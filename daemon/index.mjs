@@ -127,54 +127,19 @@ function buildWinHotkey(keys) {
 }
 
 
-/* Local copies of the pure validators (executors.mjs exports them too; duplicated here so index.mjs has no import cycle). */
-const MAX_TYPE_LEN = 500;
-function validateClick(x, y, button, bounds) {
-  const b = button ?? 'left';
-  if (!['left', 'right', 'middle'].includes(b)) return { ok: false, detail: 'click button must be left, right or middle' };
-  if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, detail: 'click needs finite integer x and y' };
-  if (!Number.isInteger(x) || !Number.isInteger(y)) return { ok: false, detail: 'click x and y must be integers' };
-  const bb = bounds || { left: 0, top: 0, width: 1920, height: 1080 };
-  if (!(bb.width > 0) || !(bb.height > 0)) return { ok: false, detail: 'click: virtual screen bounds are invalid' };
-  if (x < (bb.left ?? 0) || y < (bb.top ?? 0) || x >= (bb.left ?? 0) + bb.width || y >= (bb.top ?? 0) + bb.height) return { ok: false, detail: `click (${x},${y}) is outside the virtual screen` };
-  return { ok: true, x, y, button: b };
-}
-const SHELL_META = /[;&|$<>`\\]|\$\(|&&|\|\||\brm\s+-rf\b|\bdel\s+\/[sq]|\bformat\s+[a-z]:|\bpowershell\b|\bcmd(\.exe)?\b|\bcurl\b|\bwget\b|\bbase64\b/i;
-function validateTypeText(text) {
-  const t = String(text ?? '');
-  if (!t.length) return { ok: false, detail: 'type needs text' };
-  if (t.length > MAX_TYPE_LEN) return { ok: false, detail: `type text is ${t.length} chars — max is ${MAX_TYPE_LEN}` };
-  if (/\p{Cs}/u.test(t)) return { ok: false, detail: 'type text has lone surrogates (invalid Unicode)' };
-  return { ok: true, text: t, shellLike: SHELL_META.test(t) };
+/* Pure validators + allow-lists come from ./executors.mjs (one copy, unit-tested by daemon/executors.test.mjs). */
+const { validateClick, validateTypeText, sendKeysEscape } = EXEC;
+const MAX_TYPE_LEN = EXEC.MAX_TYPE_LEN;
+const userApps = getKV('apps') || {};              // user-configured allow-list entries { name: 'full/path/to/exe' }
+function resolveAppName(name) { return EXEC.resolveApp(actionTarget(name), process.platform, { userApps }); }
+const actionTarget = (t) => String(t ?? '').trim();
+function linuxBackend() {
+  const env = process.env; const has = (t) => (env.PATH || '').split(':').some((d) => fs.existsSync(path.join(d, t)));
+  return EXEC.linuxBackend(env, has);
 }
 
 /* ───────────── real OS executors (wired to the same classifier/approval/dry-run as hotkeys) ───────────── */
 const MAX_QUEUE = 8;
-const WIN_ALLOW = { notepad:1, calc:1, calculator:1, explorer:1, files:1, terminal:1, cmd:1, powershell:1, edge:1, chrome:1, firefox:1, browser:1, paint:1, mspaint:1, settings:1, taskmgr:1, magnifier:1, snippingtool:1, voiceaccess:1, osk:1, control:1, regedit:1 };
-const WIN_KNOWN = { notepad:['C:/Windows/System32/notepad.exe','C:/Windows/notepad.exe'], calc:['C:/Windows/System32/calc.exe'], explorer:['C:/Windows/explorer.exe'], cmd:['C:/Windows/System32/cmd.exe'], powershell:['C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'], taskmgr:['C:/Windows/System32/taskmgr.exe'], mspaint:['C:/Windows/System32/mspaint.exe'], osk:['C:/Windows/System32/osk.exe'], magnify:['C:/Windows/System32/magnify.exe'], snippingtool:['C:/Windows/System32/snippingtool.exe'], voiceaccess:['C:/Windows/System32/voiceaccess.exe'], control:['C:/Windows/System32/control.exe'], regedit:['C:/Windows/System32/regedit.exe'], msedge:['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'], chrome:['C:/Program Files/Google/Chrome/Application/chrome.exe'], firefox:['C:/Program Files/Mozilla Firefox/firefox.exe'], wt:['C:/Users/AppData/Local/Microsoft/WindowsApps/wt.exe'] };
-const LINUX_ALLOW = { notepad:['gedit','mousepad','kate','leafpad'], texteditor:['gedit','mousepad','kate','leafpad'], calc:['gnome-calculator','kcalc','galculator','mate-calc'], explorer:['nautilus','thunar','dolphin','nemo','pcmanfm','xdg-open'], files:['nautilus','thunar','dolphin','nemo','pcmanfm','xdg-open'], terminal:['xterm','gnome-terminal','konsole','xfce4-terminal','x-terminal-emulator','kgx','alacritty','kitty'], browser:['xdg-open'], firefox:['firefox','firefox-esr'], chrome:['google-chrome','chromium','chromium-browser'], settings:['gnome-control-center','systemsettings5','xfce4-settings-manager'], paint:['gimp','krita'] };
-const userApps = getKV('apps') || {};              // user-configured allow-list entries { name: 'full/path/to/exe' }
-function resolveAppName(name) {
-  const raw = String(name ?? '').trim().toLowerCase().replace(/\.exe$/, '');
-  if (userApps[raw]) return { ok: true, exe: String(userApps[raw]), viaDll: false, source: 'user-config' };
-  if (IS_WIN) { const c = WIN_ALLOW[raw]; if (!c) return { ok: false, detail: `open_app: "${raw}" is not on the allow-list` };
-    for (const d of (process.env.PATH || '').split(';').filter(Boolean)) for (const exe of [raw + '.exe', raw]) if (fs.existsSync(path.join(d, exe))) return { ok: true, exe, viaDll: false };
-    for (const k of WIN_KNOWN[raw] || []) if (fs.existsSync(k)) return { ok: true, exe: k, viaDll: false };
-    return { ok: true, exe: raw === 'settings' ? 'ms-settings:' : (WIN_KNOWN[raw] || [raw + '.exe'])[0], viaDll: true }; }
-  if (process.platform === 'linux') { const c = LINUX_ALLOW[raw]; if (!c) return { ok: false, detail: `open_app: "${raw}" is not on the allow-list` };
-    for (const d of (process.env.PATH || '').split(':').filter(Boolean)) for (const exe of c) if (fs.existsSync(path.join(d, exe))) return { ok: true, exe, viaDll: false };
-    return { ok: true, exe: c[0], viaDll: false }; }
-  return { ok: false, detail: `Real OS input is not implemented on ${process.platform} in this daemon` };
-}
-function linuxBackend() {
-  const env = process.env; const has = (t) => (env.PATH || '').split(':').some((d) => fs.existsSync(path.join(d, t)));
-  const session = String(env.XDG_SESSION_TYPE || '').toLowerCase();
-  const wayland = !!env.WAYLAND_DISPLAY || session === 'wayland';
-  const x11 = session === 'x11' || (!!env.DISPLAY && !wayland);
-  if (wayland && !x11) return has('ydotool') ? { ok: true, tool: 'ydotool' } : { ok: false, detail: 'Wayland session: ydotool is required for real input (not found on PATH). Install it and enable its ydotool service, or log in to an X11 session.' };
-  if (x11) return has('xdotool') ? { ok: true, tool: 'xdotool' } : { ok: false, detail: 'X11 session: xdotool is required for real input (not found on PATH). Install it (e.g. sudo apt install xdotool).' };
-  return { ok: false, detail: 'No X11 or Wayland session detected (XDG_SESSION_TYPE is empty) — cannot send real input.' };
-}
 function winVirtualScreen() {
   return new Promise((resolve) => {
     const ps = "Add-Type -AssemblyName System.Windows.Forms; $v=[System.Windows.Forms.SystemInformation]::VirtualScreen; Write-Output (\"{0},{1},{2},{3}\" -f $v.Left,$v.Top,$v.Width,$v.Height)";
@@ -191,17 +156,6 @@ function winClick(x, y, button, dbl) {
     const ps = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class M { [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int x,int y); [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f,uint dx,uint dy,uint d,UIntPtr e); }'; [M]::SetCursorPos(" + x + "," + y + "); Start-Sleep -Milliseconds 20; [M]::mouse_event(" + down + ",0,0,0,[UIntPtr]::Zero); [M]::mouse_event(" + up + ",0,0,0,[UIntPtr]::Zero);" + (dbl ? " Start-Sleep -Milliseconds 60; [M]::mouse_event(" + down + ",0,0,0,[UIntPtr]::Zero); [M]::mouse_event(" + up + ",0,0,0,[UIntPtr]::Zero);" : "");
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 6000, windowsHide: true }, (e) => e ? reject(e) : resolve());
   });
-}
-function sendKeysEscape(text) {
-  return Array.from(String(text)).map((ch) => {
-    if (ch === '{') return '{}';
-    if (ch === '}') return '}}';
-    if ('+^%~()[]'.includes(ch)) return '{' + ch + '}';
-    if (ch === '\n') return '{ENTER}';
-    if (ch === '\r') return '';
-    if (ch === '\t') return '{TAB}';
-    return ch;
-  }).join('');
 }
 function runChild(exe, args, label) {
   return new Promise((resolve, reject) => {
