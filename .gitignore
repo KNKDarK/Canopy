@@ -1,0 +1,6 @@
+node_modules/
+dist/
+overlay-host/node_modules/
+overlay-host/package-lock.json
+daemon/data/
+daemon/*.json

@@ -1,0 +1,18 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap');
+@import "tailwindcss";
+
+*{scrollbar-width:thin;scrollbar-color:#334155 transparent}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-thumb{background:#334155;border-radius:99px}
+::-webkit-scrollbar-track{background:transparent}
+body{font-family:'Inter',system-ui,sans-serif;background:#070d18;color:#e2e8f0}
+.mono{font-family:'JetBrains Mono',monospace}
+@keyframes pulse-ring{0%{transform:scale(.7);opacity:.9}100%{transform:scale(1.9);opacity:0}}
+.pulse-ring{animation:pulse-ring 1.8s ease-out infinite}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.25}}
+.blink{animation:blink 1.2s infinite}
+@keyframes slideUp{from{transform:translateY(8px);opacity:0}to{transform:translateY(0);opacity:1}}
+.slide-up{animation:slideUp .18s ease-out}
+input[type=range]{accent-color:#10b981}
+/* OS overlay window (?overlay=1): fully transparent page so only the pill is visible */
+html.overlay-window,html.overlay-window body,html.overlay-window #root{background:transparent !important;overflow:hidden}

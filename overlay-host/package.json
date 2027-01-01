@@ -1,0 +1,17 @@
+{
+  "name": "canopy-overlay-host",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Optional Electron host that turns the Canopy bubble into a real always-on-top, non-activating, click-through OS overlay window.",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "start:x11": "CANOPY_FORCE_X11=1 electron ."
+  },
+  "devDependencies": {
+    "electron": ">=30.0.0"
+  },
+  "optionalDependencies": {
+    "koffi": ">=2.8.0"
+  }
+}
