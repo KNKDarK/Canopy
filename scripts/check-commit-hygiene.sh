@@ -1,8 +1,8 @@
 #!/bin/sh
 # Audits recent history: every commit must be authored AND committed solely by the repo owner and
 # carry zero Co-Authored-By / AI-attribution trailers.
-#   usage:  scripts/check-commit-hygiene.sh [N=5]        owner name: $CANOPY_OWNER (default KNKDarK)
-OWNER="${CANOPY_OWNER:-KNKDarK}"
+#   usage:  scripts/check-commit-hygiene.sh [N=5]        owner name: $CANOPY_OWNER (default knkDarK)
+OWNER="${CANOPY_OWNER:-knkDarK}"
 N="${1:-5}"
 
 git log -n "$N" --pretty=fuller || exit 2

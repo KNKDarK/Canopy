@@ -2,7 +2,7 @@
 
 > **What exists today (honest).** Three parts: the browser app (`src/`, Vite + React), the optional OS overlay host (`overlay-host/`, Electron), and a minimal daemon (`daemon/index.mjs`, Node ≥ 22, no npm installs).
 >
-> The **daemon** is real and loopback-only (`http://127.0.0.1:8765`, token required): SQLite history + retention, HF token in the Windows credential store, and allow-listed hotkeys sent on Windows (dry-run ON by default). It does **not** implement open-app / click / type or Linux/macOS input yet.
+> The **daemon** is real and loopback-only (`http://127.0.0.1:8765`, token required): SQLite history + retention, HF token in the Windows credential store, and allow-listed hotkeys sent on Windows (dry-run ON by default). It also runs `open-app`, `click` and `type` behind the same approval gate and dry-run switch: `open-app` is allow-list only, `click` validates integer bounds and needs `xdotool` (X11) or `ydotool` (Wayland), `type` has a 500-character limit and escapes SendKeys. macOS input is not implemented.
 >
 > **Local models** are three backends the browser talks to directly (Ollama, LM Studio, llama-server). "Connect models" probes them; when the daemon is paired, it can proxy them if browser CORS blocks loopback.
 >
@@ -267,8 +267,8 @@ they name an AI tool or `[bot]` — human sign-offs are kept. (An earlier versio
 `ai` and would have deleted sign-offs such as “Fabian”; fixed.) It was exercised with real `git commit`s
 in a scratch repo: all variants stripped, human trailers kept. `git commit --no-verify` bypasses any
 hook, so `scripts/check-commit-hygiene.sh` audits history and fails on any forbidden trailer or any
-author/committer other than `KNKDarK` (override with `CANOPY_OWNER`).
+author/committer other than `knkDarK` (override with `CANOPY_OWNER`).
 
-Every commit must be authored solely by the repo owner (`KNKDarK`) — no co-author trailers,
+Every commit must be authored solely by the repo owner (`knkDarK`) — no co-author trailers,
 tool attributions, or bot signatures. This workspace is not a git repository, so no commits were
 created here.
