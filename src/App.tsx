@@ -155,7 +155,7 @@ export default function App(){
   const [hfTokenMem,setHfTokenMem]=useState('');
   const [hfUser,setHfUser]=useState<any>(null);
   const [hfBusy,setHfBusy]=useState(false);
-  const [downloads,setDownloads]=useState<Record<string,{pct:number;state:string;received:number;sha?:string;error?:string}>>({});
+  const [downloads,setDownloads]=useState<Record<string,{pct:number;state:string;received:number;sha?:string;error?:string;resume?:'resumed'|'restarted'|'fresh';hashState?:'hashing'|'verified'|'mismatch'|'unverified';hashMsg?:string}>>({});
   const dlCtlRef=useRef<Record<string,AbortController>>({});
   const dlRecvRef=useRef<Record<string,number>>({});
   const dlCancelledRef=useRef<Set<string>>(new Set());
@@ -165,6 +165,7 @@ export default function App(){
   const [inferPrompt,setInferPrompt]=useState('Reply with exactly: Canopy online. Then list your model name.');
   const [inferOut,setInferOut]=useState('');
   const [visionOut,setVisionOut]=useState('');
+  const [visionAttach,setVisionAttach]=useState<'none'|'text-only'|'attached'>('none');
   const [visionBusy,setVisionBusy]=useState(false);
   const [captureNext,setCaptureNext]=useState(false);
   const [capturedCombo,setCapturedCombo]=useState('');
@@ -494,7 +495,8 @@ export default function App(){
       return;
     }
     if(danger.dangerous){
-      log('gate',`Auto-approve rule matched a SOFT gate (${ruins.join(', ')}) — no approval needed${hardGate(ruins)?' (hard gate — never auto-approved)':''}${dryRun?' · rehearsed (dry-run)':''}${daemonOk&&!daemonRef.current.dryRun?' · daemon dry-run is OFF':''}`);
+      log('gate',`Auto-approve rule matched a SOFT gate (${ruins.join(', ')}) — recorded as Auto-approved (no gate)${hardGate(ruins)?' (hard gate — never auto-approved)':''}${dryRun?' · rehearsed (dry-run)':''}${daemonOk&&!daemonRef.current.dryRun?' · daemon dry-run is OFF':''}`);
+      addHistory({cmd,status:'dry-run',detail:`Auto-approved by rule (soft gate: ${ruins.join(', ')}) — no approval needed${dryRun?' · rehearse':''}`,reasons:ruins,route});
     }
     await executeRoute(cmd,route,false,daemonOk&&!danger.dangerous?2:0);   // paired daemon runs it; dangerous commands go through the approval gate first
   },[command,running,settings,executeRoute,log,addHistory,dryRun,daemonOk]);
@@ -519,7 +521,7 @@ export default function App(){
     Object.values(dlCtlRef.current).forEach(c=>{try{c.abort();}catch{}});
     // Reset out of Planning / approval at once (bubbleReducer sends STOP from any active state back to idle).
     bubbleDispatch({type:'STOP',reason:why});
-    log('stop',`${why} — pending cleared, ${aborted} in-flight inference request(s) aborted, mic released`); setStatusLine(why+'. Queue cleared, modifiers released.');
+    log('stop',`${why} — pending cleared, ${aborted} in-flight inference request(s) aborted, mic released`); setStatusLine(why+'. Planning cleared, queue cleared, modifiers released.');
     setModState(s=>releaseAllModifiers(s));
   },[log,releaseMic]);
 
@@ -538,6 +540,7 @@ export default function App(){
   const approvePending=useCallback(()=>{
     if(!pending||running) return;                   // no pending command (e.g. cleared by Stop/Kill) → do nothing
     const p=pending; setPending(null); if(blockedRef.current===p.cmd) blockedRef.current=null;   // approval unblocks this command
+    setHistory(prev=>prev.map(h=>h.status==='pending'&&h.cmd===p.cmd?{...h,detail:'Approved by user',reasons:[]}:h));
     bubbleDispatch({type:'APPROVE'});
     if(daemonOk && !p.rank){ p.rank=2; }   // paired daemon runs approved commands itself
     executeRoute(p.cmd,p.route,true,p.rank??1);
@@ -695,13 +698,16 @@ export default function App(){
     const exp=await fetchExpectedSha256(m, fetch);
     return {sha, expected:exp.sha, match: exp.sha ? sha===exp.sha : null, source:exp.source};
   }
-  async function shaFile(m:GgufModel):Promise<{sha:string; verdict:string}>{
-    const res=await checkModelSha(m);
-    const verdict=res.match===true?'VERIFIED — matches the HF LFS hash':res.match===false?'MISMATCH against the expected HF LFS hash':'no expected hash from HF ('+res.source+') — hash recorded, cannot compare';
-    if(res.match===false) setDownloads(d=>({...d,[m.id]:{...d[m.id],state:'error',error:'SHA-256 mismatch — file not trusted. Delete the file and download again.',sha:res.sha}}));
-    return {sha:res.sha, verdict};
+  async function shaFile(m:GgufModel):Promise<{sha:string; verdict:string; hs:'verified'|'mismatch'|'unverified'; msg:string}>{
+    setDownloads(d=>({...d,[m.id]:{...(d[m.id]||{pct:0,state:'complete',received:0}),hashState:'hashing',hashMsg:'Hashing the downloaded file bytes…'}}));
+    let res; try{ res=await checkModelSha(m); }catch(e:any){ setDownloads(d=>({...d,[m.id]:{...(d[m.id]||{pct:0,state:'idle',received:0}),hashState:'unverified',hashMsg:e?.message||String(e)}})); throw e; }
+    const hs: 'verified'|'mismatch'|'unverified' = res.match===true?'verified':res.match===false?'mismatch':'unverified';
+    const verdict=hs==='verified'?'Verified — matches the HF LFS hash':hs==='mismatch'?'Mismatch against the expected HF LFS hash':'Unverified — no expected hash from HF ('+res.source+')';
+    setDownloads(d=>({...d,[m.id]:{...d[m.id],sha:res.sha,hashState:hs,hashMsg:verdict+(res.expected?' · expected '+res.expected.slice(0,16)+'…':''),...(hs==='mismatch'?{state:'error',error:'SHA-256 mismatch — file not trusted. Delete the file and download again.'}:{})}}));
+    return {sha:res.sha, verdict:String(verdict).toUpperCase(), hs, msg:verdict};
   }
   const activeDl = useRef<Record<string,{ctl:AbortController; resume:(()=>void)|null}>>({});
+
   // Resumable download: streamDownload validates 206 + Content-Range before appending; OPFS keeps multi-GB out of RAM; SHA-256 = real file bytes vs HF LFS oid.
   async function downloadModel(m:GgufModel,resume=false){
     const prev=activeDl.current[m.id]; if(prev&&!resume){ return; }
@@ -709,26 +715,28 @@ export default function App(){
     const startBytes=resume?(dlRecvRef.current[m.id]||0):0;
     if(!resume) dlRecvRef.current[m.id]=0;
     const json={headers:{} as Record<string,string>}; if(hfTokenMem) json.headers.Authorization=`Bearer ${hfTokenMem}`;
-    setDownloads(d=>({...d,[m.id]:{pct:Math.round((startBytes/(m.sizeGB*1e9))*100),state:'downloading',received:startBytes}}));
+    setDownloads(d=>({...d,[m.id]:{pct:Math.round((startBytes/(m.sizeGB*1e9))*100),state:'downloading',received:startBytes,resume:resume?'resumed':'fresh',hashState:undefined}}));
     log('download',`${resume?'Resuming':'Downloading'} ${m.file} from HF${startBytes?` Range: bytes=${startBytes}-`:''}`);
     const sink=await opfsSink(m.file);
     try{
       const res=await streamDownload({url:hfResolveUrl(m),startBytes,expectedTotal:m.sizeGB*1e9,signal:ctl.signal,headers:json.headers,sink,
-        onProgress:(received,total)=>setDownloads(d=>{ dlRecvRef.current[m.id]=received; return {...d,[m.id]:{pct:Math.min(100,Math.round((received/total)*100)),state:'downloading',received}}; })});
+        onProgress:(received,total)=>setDownloads(d=>{ dlRecvRef.current[m.id]=received; return {...d,[m.id]:{...d[m.id],pct:Math.min(100,Math.round((received/total)*100)),state:'downloading',received}}; })});
       if(!res.ok){
         if(res.kind==='status'&&(res.status===401||res.status===403)){ setDownloads(d=>({...d,[m.id]:{pct:0,state:'error',received:startBytes,error:`HTTP ${res.status} — ${m.gated?'gated repo: accept licence on HF first':'check HF token scopes'}. Download paused fail-closed.`}})); log('download',`${m.id} HTTP ${res.status} — gated/auth. Accept licence: https://huggingface.co/${m.repo}`); }
-        else if(res.kind==='resume'){ setDownloads(d=>({...d,[m.id]:{pct:Math.round((startBytes/(m.sizeGB*1e9))*100),state:'paused',received:startBytes,error:res.error}})); log('download',`${m.id} resume refused: ${res.error} — partial file kept, download paused`); }
+        else if(res.kind==='resume'){ setDownloads(d=>({...d,[m.id]:{...d[m.id],pct:Math.round((startBytes/(m.sizeGB*1e9))*100),state:'paused',received:startBytes,resume:'restarted',error:res.error+' Press Download again to start from byte 0 (200 Restarted).'}})); log('download',`${m.id} resume refused: ${res.error} — partial file kept, download paused`); }
         else if(res.kind==='status'){ setDownloads(d=>({...d,[m.id]:{pct:0,state:'error',received:startBytes,error:`HTTP ${res.status} from HF resolve (browser CORS may block large files)`}})); log('download',`${m.id} HTTP ${res.status}`); }
         return;
       }
       dlRecvRef.current[m.id]=res.received;
+      // 206 Resumed = the server honored our Range; 200 Restarted = bytes from 0 (server ignored Range or fresh download).
+      const rm: 'resumed'|'restarted'|'fresh' = res.mode;
+      const resumeLabel = rm==='resumed'?'206 Resumed':rm==='restarted'?'200 Restarted':undefined;
+      setDownloads(d=>({...d,[m.id]:{...d[m.id],pct:100,state:'complete',received:res.received,resume:rm,hashState:'hashing',hashMsg:'Hashing the downloaded file bytes…'}}));
+      log('download',`${m.file} transfer complete · ${resumeLabel||'fresh download'} (HTTP ${res.status})`);
       let sha=''; let shaLabel='';
-      try{ if(sink){
-          const v=await shaFile(m); sha=v.sha; shaLabel=v.verdict;
-          if(/MISMATCH/.test(v.verdict)){ setSettings({}); setStatusLine('Downloaded file FAILED SHA-256 — not trusted, not activated.'); setRunning(false); log('sha256',`${m.id} ${v.verdict} — not activated`); return; }
-        } else { const v=await shaFile(m); sha=v.sha; shaLabel=v.verdict; }
-      }catch(e:any){ shaLabel='hash not computed: '+(e?.message||e); }
-      setDownloads(d=>({...d,[m.id]:{pct:100,state:'complete',received:res.received,sha}}));
+      try{ const v=await shaFile(m); sha=v.sha; shaLabel=v.verdict; if(v.hs==='mismatch'){ setStatusLine('Downloaded file FAILED SHA-256 — not trusted, not activated.'); log('sha256',`${m.id} ${v.verdict} — not activated`); return; } }
+      catch(e:any){ shaLabel='hash not computed: '+(e?.message||e); }
+      setDownloads(d=>({...d,[m.id]:{...d[m.id],pct:100,state:'complete',received:res.received,sha}}));
       log('download',`Complete ${m.file} — ${(res.received/1e9).toFixed(2)} GB · SHA-256 ${sha.slice(0,16)}… (${shaLabel})`);
       setSettings({activeModelId:m.id});
       setStatusLine(`Downloaded & activated ${m.name}${/MISMATCH|not computed/.test(shaLabel)?' — check the SHA-256 note':''}`);
@@ -749,7 +757,7 @@ export default function App(){
   function cancelDownload(id:string){ dlCancelledRef.current.add(id); dlCtlRef.current[id]?.abort(); dlRecvRef.current[id]=0; setDownloads(d=>({...d,[id]:{pct:0,state:'cancelled',received:0}})); log('download',`Cancelled ${id} — partial bytes discarded`); }
   async function verifySha(m:GgufModel){
     setStatusLine(`Hashing the downloaded file ${m.file} (real bytes)…`);
-    try{ const v=await shaFile(m); setDownloads(d=>({...d,[m.id]:{...(d[m.id]||{pct:0,state:'idle',received:0}),sha:v.sha}})); log('sha256',`${m.id}: SHA-256 of the downloaded file = ${v.sha} — ${v.verdict}`); setStatusLine(`SHA-256 ${v.verdict} (${v.sha.slice(0,20)}…)`); }
+    try{ const v=await shaFile(m); log('sha256',`${m.id}: SHA-256 of the downloaded file = ${v.sha} — ${v.verdict}`); setStatusLine(`SHA-256 ${v.verdict} (${v.sha.slice(0,20)}…)`); }
     catch(e:any){ log('sha256',`${m.id}: ${e?.message||e}`); setStatusLine(`SHA-256 check failed: ${e?.message||e}`); }
   }
 
@@ -765,6 +773,7 @@ export default function App(){
     const v=videoRef.current; const c=previewRef.current; let frame=''; let pixels=false;
     if(capturing&&v&&c&&v.videoWidth&&c.width>0&&c.height>0){ try{ frame=captureFrameDataUrl(); pixels=!!frame; }catch{} }
     const sees=!!frame&&canSeeImages(target.kind,target.model,target.catalogModel);
+    setVisionAttach(!pixels?'none':sees?'attached':'text-only');
     if(!pixels){ setVisionOut('No screen frame yet — nothing was sent. Start live capture on Screen Guide (getDisplayMedia), then run this again. The Vision AI is never called without real frame bytes.'); return; }
     if(!sees){ setVisionOut(`The Vision model “${target.model}” (${target.kind}) cannot read images, so no frame was attached — nothing was sent. Pick a multimodal model (Gemma 3 4B IT) in Settings › Vision & Screen Guide.`); log('vision-ai',`vision model ${target.model} is text-only — request refused, no pretend analysis`); return; }
     setVisionBusy(true); setVisionOut('Vision AI analyzing the captured frame…');
@@ -918,7 +927,7 @@ export default function App(){
         </div>
         <div className="mt-3 flex items-center gap-1.5 text-[11px] bg-slate-900/80 border border-slate-800 rounded-lg px-2.5 py-1.5">
           <span className={`w-2 h-2 rounded-full ${daemonPaired?'bg-emerald-400':'bg-amber-400'} ${!daemonPaired?'blink':''}`}/>
-          <span className="text-slate-300">{daemonPaired?`Models ready · ${connectedBackend?.name}`:'Local models — not connected'}</span>
+          <span className="text-slate-300">{daemonPaired?`Backend connected · ${connectedBackend?.name}`:'Backend not connected'}</span>
         </div>
       </div>
 
@@ -959,9 +968,9 @@ export default function App(){
     <main className="flex-1 min-w-0 flex flex-col min-h-0 relative">
       {/* Single-line telemetry strip */}
       <header className="h-11 shrink-0 bg-[#0a1322] border-b border-slate-800 flex items-center gap-0 px-3 overflow-x-auto whitespace-nowrap text-[12px]">
-        <span className="flex items-center gap-1.5 pr-3"><span className={`w-2 h-2 rounded-full ${daemonPaired?'bg-emerald-400':'bg-slate-600'}`}/><span className="text-slate-500">Model</span><span className="font-semibold text-slate-100">{connectedBackend?connectedBackend.name:'None'}</span><span className="text-slate-500 text-[10px] hidden xl:inline" title={`Active model: ${activeModel.name} ${activeModel.quant} · backend id ${activeModel.backendId}`}>· {activeModel.params} {activeModel.quant}</span>
-          {!daemonPaired&&<button onClick={pairDaemon} className="ml-1 text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-600/50 hover:bg-amber-500/25 rounded-full px-2 py-0.5" title="Probe Ollama / LM Studio / llama-server">Connect models</button>}
-          <span className="ml-2 flex items-center gap-1 text-[10px]" title="Canopy daemon: SQLite history, retention, HF token keychain (Windows), allow-listed hotkeys"><span className={`w-1.5 h-1.5 rounded-full ${daemonOk?'bg-emerald-400':'bg-slate-600'}`}/><span className={daemonOk?'text-emerald-300':'text-slate-500'}>daemon {daemonOk?'paired':'off'}</span></span>
+        <span className="flex items-center gap-1.5 pr-3"><span className={`w-2 h-2 rounded-full ${daemonPaired?'bg-emerald-400':'bg-slate-600'}`}/><span className={`font-semibold ${daemonPaired?'text-emerald-300':'text-slate-400'}`}>{daemonPaired?`Backend connected · ${connectedBackend!.name}`:'Backend not connected'}</span><span className="text-slate-500 text-[10px] hidden xl:inline" title={`Active model: ${activeModel.name} ${activeModel.quant} · backend id ${activeModel.backendId}`}>· {activeModel.params} {activeModel.quant}</span>
+          {!daemonPaired&&<button onClick={pairDaemon} className="ml-1 text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-600/50 hover:bg-amber-500/25 rounded-full px-2 py-0.5" title="Probe Ollama / LM Studio / llama-server">Probe backends</button>}
+          <span className="ml-2 flex items-center gap-1 text-[10px]" title="Canopy daemon: SQLite history, retention, HF token keychain (Windows), allow-listed hotkeys. Paired = the daemon answered and accepted the token."><span className={`w-1.5 h-1.5 rounded-full ${daemonOk?'bg-emerald-400':'bg-slate-600'}`}/><span className={daemonOk?'text-emerald-300':'text-slate-500'}>{daemonOk?'Daemon paired':'Daemon not paired'}</span></span>
         </span>
         <Sep/><Tel label="Gen" value={metrics.gen!=null?`${metrics.gen} tok/s`:'—'} title="Generation speed from last real streaming inference"/>
         <Sep/><Tel label="PP" value={metrics.pp??'—'} title="Prompt processing from llama-server / Ollama timings: tok/s once ≥16 prompt tokens were evaluated, else ms. (+N cached) = tokens served from the warm KV prefix."/>
@@ -1022,7 +1031,7 @@ export default function App(){
                   <Row k="Per-process AIs" v={(['llm','vision','router','docs','stt'] as ProcessId[]).map(pid=>{const c=(settings.processes||cloneDefaults())[pid]; return `${({llm:'Planner',vision:'Vision',router:'Router',docs:'Docs',stt:'STT'})[pid]}:${!c.enabled?'off':c.provider==='inherit'?'main':c.provider}`;}).join(' · ')}/>
                 </div>
                 {(()=>{ const dl=downloads[activeModel.id]; return dl&&dl.state!=='complete'? <div className="mt-3">
-                  <div className="flex justify-between text-[11px] text-slate-400 mb-1"><span>{dl.state} — {activeModel.file}</span><span>{dl.pct}% · {fmtBytes(dl.received)}</span></div>
+                  <div className="flex justify-between text-[11px] text-slate-400 mb-1"><span>{dl.state} — {activeModel.file}</span><span className="flex gap-1.5 items-center">{dl.resume&&dl.resume!=='fresh'&&<span className={`text-[10px] font-semibold rounded px-1.5 py-0.5 border ${dl.resume==='resumed'?'bg-emerald-900/40 text-emerald-300 border-emerald-700/50':'bg-amber-900/30 text-amber-200 border-amber-700/50'}`}>{dl.resume==='resumed'?'206 Resumed':'200 Restarted'}</span>}{dl.hashState&&<span className={`text-[10px] font-semibold rounded px-1.5 py-0.5 border ${dl.hashState==='verified'?'bg-emerald-900/40 text-emerald-300 border-emerald-700/50':dl.hashState==='mismatch'?'bg-red-900/50 text-red-200 border-red-700/60':dl.hashState==='hashing'?'bg-cyan-900/40 text-cyan-200 border-cyan-700/50':'bg-slate-800 text-slate-400 border-slate-700'}`} title={dl.hashMsg}>SHA-256 {dl.hashState==='verified'?'Verified':dl.hashState==='mismatch'?'Mismatch':dl.hashState==='hashing'?'Hashing…':'Unverified'}</span>}{dl.pct}% · {fmtBytes(dl.received)}</span></div>
                   <div className="h-2 bg-slate-800 rounded-full overflow-hidden"><div className="h-full bg-cyan-500 transition-all" style={{width:`${dl.pct}%`}}/></div>
                   {dl.error&&<div className="text-[11px] text-red-300 mt-1">{dl.error}</div>}
                 </div>: dl?.state==='complete'? <div className="mt-3 text-[11px] text-emerald-300 flex items-center gap-1.5"><Check size={13}/> Downloaded · SHA-256 {dl.sha?.slice(0,16)}… · active</div>: <div className="mt-3 text-[11px] text-slate-500">No active download. Catalog is filtered for ≤4 GB VRAM; gated repos show a 403 badge + licence link.</div>; })()}
@@ -1087,7 +1096,7 @@ export default function App(){
                 <canvas ref={previewRef} className="hidden"/>
               </div>
               {screenErr&&<div className="text-xs text-red-300 mt-2">{screenErr}</div>}
-              <p className="text-[11px] text-slate-500 mt-2 leading-relaxed">getDisplayMedia asks you to pick a screen/window. Inference frames are downscaled to ≤{settings.visionMaxPx}px; overlay clicks convert normalized → CSS px → physical px with monitor offset + DPI ({mon.scaleFactor}× here, {mon.name}).</p>
+              <p className="text-[11px] text-slate-500 mt-2 leading-relaxed">getDisplayMedia asks you to pick a screen/window. Inference frames are downscaled to ≤{settings.visionMaxPx}px; overlay clicks convert normalized → CSS px → physical px with monitor offset + DPI ({mon.scaleFactor}× here, {mon.name}). The attachment badge shows <b className="text-slate-300">Image attached</b> only after a real captured JPEG was sent; without a captured frame the request is <b className="text-slate-300">text-only</b> and is refused for the Vision AI.</p>
             </section>
             <div className="space-y-4">
               <section className="bg-[#0b1424] border border-slate-800 rounded-2xl p-4">
@@ -1099,6 +1108,8 @@ export default function App(){
                   <Row k="Overlay mapping" v={settings.overlayFullRes?'Full-res physical coords':'CSS px only'}/>
                   <Row k="Monitor" v={`${mon.name} · ${mon.width}×${mon.height} · offset (${mon.x},${mon.y}) · scale ${mon.scaleFactor}×`}/>
                   <Row k="Hover physical" v={hoverCoord?`(${hoverCoord.physX}, ${hoverCoord.physY})`:'move over canvas'}/>
+                  <Row k="Image attachment" v=""/>
+                  <div className="-mt-1.5 mb-1"><span className={`inline-flex items-center gap-1.5 text-[11px] font-semibold rounded-full px-2.5 py-1 border ${visionAttach==='attached'?'bg-emerald-900/40 text-emerald-300 border-emerald-700/50':visionAttach==='text-only'?'bg-amber-900/30 text-amber-200 border-amber-700/50':'bg-slate-800 text-slate-400 border-slate-700'}`}>{visionAttach==='attached'?'Image attached':visionAttach==='text-only'?'No screenshot attached (text-only)':capturing?'Image attached on next analysis (capture running)':'No screenshot attached (text-only)'}</span></div>
                 </div>
                 <button onClick={()=>setSettingsOpenTracked(true,'vision')} className="mt-3 text-xs bg-slate-800 border border-slate-700 hover:bg-slate-700 px-3 py-1.5 rounded-lg">Vision & Screen Guide settings</button>
                 <button disabled={visionBusy} onClick={analyzeScreenWithVision} className="mt-2 w-full text-xs bg-cyan-700 hover:bg-cyan-600 disabled:opacity-50 text-white px-3 py-2 rounded-lg flex items-center justify-center gap-1.5"><ScanEye size={14}/> {visionBusy?'Vision AI analyzing…':'Analyze current screen with Vision AI'}</button>

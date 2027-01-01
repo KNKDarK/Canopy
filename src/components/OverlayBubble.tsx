@@ -148,7 +148,7 @@ export function OverlayBubble({mode,snap,meterRef,onAction,onMove,onDragEndScree
         <div className="flex items-center gap-2 cursor-grab shrink-0">
           <Grip size={14} className="text-slate-500 shrink-0"/>
           <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${tone.dot}`}/>
-          <span className="text-[12px] font-bold text-white">{stateLabel({state,haltKind:snap.haltKind})}</span>
+          <span className="text-[12px] font-bold text-white">{stateLabel({state,haltKind:snap.haltKind})}</span><span className="text-[9px] mono text-slate-500">{pttLabel}</span><span className="text-[9px] mono text-slate-500">{pttLabel}</span>
           {state==='awaiting_approval'&&snap.risk&&<span className={`ml-auto text-[9px] font-bold border rounded-full px-2 py-0.5 flex items-center gap-1 ${RISK[snap.risk].c}`}><ShieldAlert size={10}/>{RISK[snap.risk].t}</span>}
           {state==='halted'&&<span className="ml-auto">{snap.haltKind==='error'?<AlertTriangle size={15} className="text-red-300"/>:snap.killed?<OctagonX size={15} className="text-red-300"/>:<Square size={13} className="text-slate-300"/>}</span>}
         </div>

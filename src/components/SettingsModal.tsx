@@ -50,7 +50,7 @@ const GROUPS:{group:string; items:{id:string;label:string;icon:any;hint?:string}
     {id:'general',label:'General',icon:MonitorCog,hint:'--dry-run default'},{id:'daemon',label:'Daemon & Pairing',icon:Link2},{id:'overlay',label:'Overlay Bubble',icon:PictureInPicture2},{id:'developer',label:'Developer',icon:Code2,hint:'Raw logs / JSON'},
   ]},
   {group:'AI Models', items:[
-    {id:'procmatrix',label:'Process Routing',icon:GitBranch,hint:'5 AIs'},{id:'stt',label:'Speech to Text',icon:Mic,hint:'own AI'},{id:'llm',label:'Language Model',icon:Brain,hint:'HF GGUF ≤4 GB'},{id:'vision',label:'Vision & Screen Guide',icon:ScanEye,hint:'own AI · 1–3 FPS'},{id:'router',label:'AI Router & Processing',icon:Route,hint:'own AI'},    {id:'docs',label:'Document Processing',icon:FileText,hint:'prompt only'},
+    {id:'procmatrix',label:'Process Routing',icon:GitBranch,hint:'5 AIs'},{id:'stt',label:'Speech to Text',icon:Mic,hint:'own AI'},{id:'llm',label:'Language Model',icon:Brain,hint:'HF GGUF ≤4 GB'},{id:'vision',label:'Vision & Screen Guide',icon:ScanEye,hint:'own AI · 1–3 FPS'},{id:'router',label:'AI Router & Processing',icon:Route,hint:'own AI'},    {id:'docs',label:'Document Processing',icon:FileText,hint:'Coming with daemon'},
   ]},
   {group:'System', items:[
     {id:'privacy',label:'Privacy & Data',icon:ShieldCheck},{id:'system',label:'System',icon:Cpu,hint:'Hardware probe'},
@@ -158,6 +158,7 @@ function ProcessAiPanel({proc,s,set,backendProbe,onTestProcess}:{proc:ProcessId;
   </div>;
 }
 
+function HashBadge({st,msg}:{st:'hashing'|'verified'|'mismatch'|'unverified';msg?:string}){ const c=st==='verified'?'bg-emerald-900/40 text-emerald-300 border-emerald-700/50':st==='mismatch'?'bg-red-900/50 text-red-200 border-red-700/60':st==='hashing'?'bg-cyan-900/40 text-cyan-200 border-cyan-700/50':'bg-slate-800 text-slate-400 border-slate-700'; const t=st==='verified'?'Verified':st==='mismatch'?'Mismatch':st==='hashing'?'Hashing…':'Unverified'; return <span title={msg} className={`text-[10px] font-semibold rounded px-1.5 py-0.5 border ${c}`}>SHA-256 {t}</span>; }
 const BUBBLE_STATES:{id:BubbleState;label:string;desc:string}[]=[
   {id:'idle',label:'idle',desc:'minimal edge pill (kill banner shows briefly after a kill)'},
   {id:'listening',label:'listening',desc:'peak-hold mic waveform'},
@@ -230,7 +231,7 @@ interface Props{
   bubble:BubbleConfig; setBubble:(x:Partial<BubbleConfig>)=>void; bubbleState:BubbleState; hostConnected:boolean; hostInfo:any; warmInfo:string; onWarmNow:()=>void; onResetBubble:()=>void;
   hfTokenInput:string; setHfTokenInput:(v:string)=>void; hfUser:any; hfBusy:boolean;
   onHfConnect:()=>void; onHfDisconnect:()=>void;
-  downloads:Record<string,{pct:number;state:string;received:number;sha?:string;error?:string}>;
+  downloads:Record<string,{pct:number;state:string;received:number;sha?:string;error?:string;resume?:'resumed'|'restarted'|'fresh';hashState?:'hashing'|'verified'|'mismatch'|'unverified';hashMsg?:string}>;
   onDownload:(m:GgufModel)=>void; onPauseDownload:(id:string)=>void; onResumeDownload:(m:GgufModel)=>void; onCancelDownload:(id:string)=>void; onVerifySha:(m:GgufModel)=>void;
   hw:any; bench:any; onReprobe:()=>void; tests:any[]; onRunTests:()=>void; backendProbe:any[];
   daemonPaired:boolean; onPairDaemon:()=>void; daemonStatus?:{connected:boolean; version?:string; paired?:boolean; realInput?:boolean}; onDaemonSettings?:(patch:{dryRun?:boolean; retentionDays?:number; rules?:string[]})=>void;
@@ -254,7 +255,7 @@ export default function SettingsModal(p:Props){
         <Field label="Display name"><input className={inp} value={s.profileName} onChange={e=>p.set({profileName:e.target.value})}/></Field>
         <Field label="Local identifier" hint="Never sent to Hugging Face or anywhere else"><input className={inp} value={s.profileEmail} onChange={e=>p.set({profileEmail:e.target.value})}/></Field>
         <Field label="Workspace / organisation"><input className={inp} value={s.org} onChange={e=>p.set({org:e.target.value})}/></Field>
-        <div className="mt-4 flex items-center gap-3 bg-slate-900 border border-slate-800 rounded-xl p-3"><div className="w-10 h-10 rounded-full bg-gradient-to-br from-emerald-400 to-cyan-600 flex items-center justify-center font-bold text-white">{s.profileName.slice(0,2).toUpperCase()}</div><div><div className="text-sm font-medium">{s.profileName}</div><div className="text-xs text-slate-500">{p.daemonPaired?'Local Daemon Paired':'Daemon not paired — fail-closed'} · HF: {p.hfUser?maskToken(p.hfUser.name||'')||'connected':'not connected'}</div></div></div>
+        <div className="mt-4 flex items-center gap-3 bg-slate-900 border border-slate-800 rounded-xl p-3"><div className="w-10 h-10 rounded-full bg-gradient-to-br from-emerald-400 to-cyan-600 flex items-center justify-center font-bold text-white">{s.profileName.slice(0,2).toUpperCase()}</div><div><div className="text-sm font-medium">{s.profileName}</div><div className="text-xs text-slate-500">{p.daemonPaired?'Backend connected':'Backend not connected'} · {p.daemonStatus?.connected&&p.daemonStatus.paired?'Daemon paired':'Daemon not paired'} · HF: {p.hfUser?maskToken(p.hfUser.name||'')||'connected':'not connected'}</div></div></div>
       </div>;
       case 'preferences': return <div>
         <h3 className="text-base font-semibold text-white">Preferences</h3>
@@ -284,7 +285,7 @@ export default function SettingsModal(p:Props){
       </div>;
       case 'daemon': return <div>
         <h3 className="text-base font-semibold text-white">Daemon & Pairing</h3><p className="text-xs text-slate-500 mt-1 leading-relaxed">Two separate things: <b className="text-slate-300">local backends</b> (Ollama / LM Studio / llama-server) answer model requests; the <b className="text-slate-300">Canopy daemon</b> (<span className="mono">node daemon/index.mjs</span>, loopback only, token required) adds SQLite history, retention, the HF token in the Windows credential store, and allow-listed hotkeys on Windows. Without the daemon, Canopy still works: history stays in this browser and actions are rehearsed on the Practice Canvas.</p>
-        <Toggle on={s.daemonAutoPair} set={v=>p.set({daemonAutoPair:v})} label="Auto-pair on launch (start with local models)" desc="At startup Canopy probes Ollama / LM Studio / llama-server once. If none answers it stays fail-closed with a 'Local models' badge — no error banner. The daemon is probed with the token below."/>
+        <Toggle on={s.daemonAutoPair} set={v=>p.set({daemonAutoPair:v})} label="Probe local backends on launch" desc="At startup Canopy probes Ollama / LM Studio / llama-server once (and the daemon when a token is set). If none answers it stays fail-closed with a 'Backend not connected' badge and 'Daemon not paired' — no error banner. The model backends are probed directly; if browser CORS blocks them, a paired daemon proxies them."/>
         <Field label="Canopy daemon endpoint" hint="Loopback only. The frontend sends the pairing token as an Authorization: Bearer header.">
           <input className={inp} value={s.daemon||'http://127.0.0.1:8765'} onChange={e=>p.set({daemon:e.target.value})}/>
         </Field>
@@ -379,7 +380,7 @@ export default function SettingsModal(p:Props){
                   {m.gated&&<div className="text-[11px] mt-1"><a className="text-amber-300 hover:underline" href={`https://huggingface.co/${m.repo}`} target="_blank" rel="noreferrer">Accept licence on Hugging Face ↗</a> <span className="text-slate-500">(avoiding 403 on download)</span></div>}
                   {dl&&<div className="mt-2">
                     <div className="h-2 bg-slate-800 rounded-full overflow-hidden"><div className="h-full bg-cyan-500 transition-all" style={{width:`${dl.pct}%`}}/></div>
-                    <div className="flex justify-between text-[11px] text-slate-400 mt-1"><span>{dl.state} · {dl.pct}% · {(dl.received/1e9).toFixed(2)} / {m.sizeGB.toFixed(1)} GB</span>{dl.sha&&<span className="mono text-emerald-300 truncate max-w-[220px]" title={dl.sha}>SHA-256 {dl.sha.slice(0,16)}…</span>}</div>
+                    <div className="flex justify-between text-[11px] text-slate-400 mt-1"><span>{dl.state} · {dl.pct}% · {(dl.received/1e9).toFixed(2)} / {m.sizeGB.toFixed(1)} GB</span><span className="flex gap-1.5">{dl.resume&&<span className={`text-[10px] font-semibold rounded px-1.5 py-0.5 border ${dl.resume==='resumed'?'bg-emerald-900/40 text-emerald-300 border-emerald-700/50':'bg-amber-900/30 text-amber-200 border-amber-700/50'}`}>{dl.resume==='resumed'?'206 Resumed':dl.resume==='restarted'?'200 Restarted':''}</span>}{dl.hashState&&<HashBadge st={dl.hashState} msg={dl.hashMsg}/>}</span></div>
                     {dl.error&&<div className="text-[11px] text-red-300 mt-1">{dl.error}</div>}
                   </div>}
                 </div>
@@ -428,7 +429,7 @@ export default function SettingsModal(p:Props){
       </div>;
       case 'docs': return <div>
         <h3 className="text-base font-semibold text-white">Document Processing</h3>
-        <div className="mt-2 text-[12px] text-amber-200 bg-amber-950/30 border border-amber-800/50 rounded-lg px-3 py-2 leading-relaxed"><b>Not implemented yet.</b> There is no document upload, text extraction, chunking or embedding pipeline in this build. The Document AI below runs only as a prompt test against its assigned model (Settings › Process Routing › Documents → “Test”). The ingestion controls are disabled until a pipeline exists.</div>
+        <div className="mt-2 text-[12px] text-amber-200 bg-amber-950/30 border border-amber-800/50 rounded-lg px-3 py-2 leading-relaxed"><b>Coming with daemon.</b> There is no document upload, text extraction, chunking or embedding pipeline in this build. The Document AI below runs only as a prompt test against its assigned model (Settings › Process Routing › Documents → “Test”). The ingestion controls are disabled until a pipeline exists.</div>
         <fieldset disabled className="opacity-50 mt-2">
           <Toggle on={s.docsEnabled} set={()=>{}} label="Enable local document ingestion (not implemented)" desc="No ingestion pipeline exists in this build."/>
           <Field label="Chunk size (chars)"><input type="number" className={inp} value={s.docChunk} readOnly/></Field>
@@ -443,8 +444,8 @@ export default function SettingsModal(p:Props){
         <Field label="History retention (days)" hint="Applied on launch and whenever entries are added: older entries are deleted from this browser's localStorage. With the daemon connected the same value is sent to it and older SQLite rows are deleted there too."><select className={sel} value={s.retentionDays} onChange={e=>{const v=+e.target.value; p.set({retentionDays:v}); p.onDaemonSettings?.({retentionDays:v});}}><option value={7}>7 days</option><option value={30}>30 days</option><option value={90}>90 days</option><option value={365}>1 year</option><option value={0}>Keep until I clear it</option></select></Field>
         <button onClick={p.onClearHistory} className="mt-2 text-xs bg-red-900/60 hover:bg-red-800 border border-red-800 text-red-200 px-3 py-1.5 rounded-lg">Clear history now</button>
         <div className="flex items-start justify-between gap-4 py-2.5 border-b border-slate-800/70">
-          <div><div className="text-sm text-slate-200">Store HF token in OS keychain</div><div className="text-xs text-slate-500 mt-0.5 leading-relaxed">Always on where supported. The minimal daemon stores it in the Windows Credential Manager; Linux and macOS keychains are not implemented. Browser-only: memory only.</div></div>
-          <span className="shrink-0 text-[10px] font-semibold px-2 py-1 rounded-md border border-emerald-800/60 text-emerald-300">Always on</span>
+          <div><div className={`text-sm ${p.daemonStatus?.connected&&p.daemonStatus.paired?'text-slate-200':'text-slate-500'}`}>Store HF token in OS keychain</div><div className="text-xs text-slate-500 mt-0.5 leading-relaxed">{p.daemonStatus?.connected&&p.daemonStatus.paired?'Daemon paired: stored in the Windows Credential Manager (Linux/macOS keychains not implemented).':'Needs the Canopy daemon. Browser-only: the token stays in memory.'}</div></div>
+          <span className={`shrink-0 text-[10px] font-semibold px-2 py-1 rounded-md border ${p.daemonStatus?.connected&&p.daemonStatus.paired?'border-emerald-800/60 text-emerald-300':'border-slate-700 text-slate-500'}`}>{p.daemonStatus?.connected&&p.daemonStatus.paired?'Daemon keychain':'Requires Desktop Daemon'}</span>
         </div>
         <div className="flex items-start justify-between gap-4 py-2.5 border-b border-slate-800/70">
           <div><div className="text-sm text-slate-200">Anonymous usage telemetry</div><div className="text-xs text-slate-500 mt-0.5 leading-relaxed">Not implemented: Canopy sends no telemetry anywhere.</div></div>

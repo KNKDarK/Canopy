@@ -62,7 +62,7 @@ export interface DownloadOpts {
   fetchImpl?:typeof fetch;
 }
 export type DownloadResult =
-  | {ok:true; status:number; total:number; received:number; bytes?:Uint8Array; sinkUsed:boolean}
+  | {ok:true; status:number; mode:'fresh'|'resumed'|'restarted'; total:number; received:number; bytes?:Uint8Array; sinkUsed:boolean}
   | {ok:false; kind:'status'; status:number}
   | {ok:false; kind:'resume'; error:string}
   | {ok:false; kind:'aborted'};
@@ -96,7 +96,8 @@ export async function streamDownload(o:DownloadOpts): Promise<DownloadResult> {
     if (e?.name==='AbortError') return {ok:false, kind:'aborted'};
     throw e;
   }
-  if (sinkUsed) return {ok:true, status:r.status, total, received, sinkUsed:true};
+  const mode: 'resumed'|'restarted'|'fresh' = r.status===206?'resumed':o.startBytes>0?'restarted':'fresh';
+  if (sinkUsed) return {ok:true, status:r.status, mode, total, received, sinkUsed:true};
   const all = new Uint8Array(buffered); let off = 0; for (const c of chunks) { all.set(c, off); off += c.length; }
-  return {ok:true, status:r.status, total, received, bytes:all, sinkUsed:false};
+  return {ok:true, status:r.status, mode, total, received, bytes:all, sinkUsed:false};
 }
