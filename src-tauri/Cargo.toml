@@ -25,7 +25,7 @@ serde_json = "1"
 rand = "0.8"
 # Linux uses the Secret Service (persistent, protected by the user's desktop keyring);
 # Windows uses the native Credential Manager. No plaintext token file or SQLite entry.
-keyring = { version = "3.6.3", default-features = false, features = ["windows-native", "linux-native-sync-persistent", "crypto-rust"] }
+keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
