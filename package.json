@@ -2,7 +2,7 @@
   "name": "canopy",
   "private": true,
   "version": "0.1.0",
-  "description": "Canopy — local-model, fail-closed desktop control agent (Tauri v2 standalone app + loopback daemon).",
+  "description": "Canopy - local-model, fail-closed desktop control agent (Tauri v2 standalone app + loopback daemon).",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -34,6 +34,6 @@
     "@vitejs/plugin-react": "5.1.1",
     "tailwindcss": "4.1.17",
     "typescript": "5.9.3",
-    "vite": "7.3.7"
+    "vite": "7.3.8"
   }
 }
