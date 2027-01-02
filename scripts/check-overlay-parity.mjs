@@ -1,5 +1,6 @@
-// Verifies overlay-host/geometry.cjs (plain Node, used by the Electron host) behaves IDENTICALLY to
-// src/lib/bubble.ts (used by the app + in-app self-tests). Run:  node scripts/check-overlay-parity.mjs
+// Verifies the plain-Node geometry reference fixture behaves IDENTICALLY to
+// src/lib/bubble.ts (used by the Tauri app + in-app self-tests). No Electron dependency.
+// Run: node scripts/check-overlay-parity.mjs
 import { createRequire } from 'node:module';
 import { build } from 'esbuild';           // ships with Vite
 import { tmpdir } from 'node:os';

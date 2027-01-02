@@ -8,7 +8,7 @@ import {windowsExStyle, describeExStyle, linuxOverlayPlan, overlayHostConfig, WS
 
 export interface CanopySettings {
   profileName:string; profileEmail:string; org:string;
-  confirmTranscript:boolean; uiSounds:boolean; startOnBoot:boolean;
+  confirmTranscript:boolean; uiSounds:boolean; startOnBoot:boolean; closeToTray:boolean;
   pttKey:string; killKey:string;
   dryRunDefault:boolean; autoApproveRules:string; confirmMultiStep:boolean;
   daemonToken:string; ollama:string; lmstudio:string; llama:string; daemon:string; daemonDryRun:boolean; daemonAutoPair:boolean;
@@ -28,7 +28,7 @@ export interface CanopySettings {
 }
 export const DEFAULT_SETTINGS: CanopySettings = {
   profileName:'KNKDarK', profileEmail:'local@canopy', org:'Canopy Local',
-  confirmTranscript:true, uiSounds:false, startOnBoot:false,
+  confirmTranscript:true, uiSounds:false, startOnBoot:false, closeToTray:true,
   pttKey:'Alt+Space', killKey:'Ctrl+Alt+Shift+X',
   dryRunDefault:true, autoApproveRules:'', confirmMultiStep:true,
   daemonToken:'', ollama:'http://127.0.0.1:11434', lmstudio:'http://127.0.0.1:1234', llama:'http://127.0.0.1:8080', daemon:'http://127.0.0.1:8765', daemonDryRun:true, daemonAutoPair:false,
@@ -57,10 +57,10 @@ const GROUPS:{group:string; items:{id:string;label:string;icon:any;hint?:string}
   ]},
 ];
 
-function Toggle({on,set,label,desc}:{on:boolean;set:(v:boolean)=>void;label:string;desc?:string}){
+function Toggle({on,set,label,desc,disabled=false}:{on:boolean;set:(v:boolean)=>void;label:string;desc?:string;disabled?:boolean}){
   return <div className="flex items-start justify-between gap-4 py-2.5 border-b border-slate-800/70 last:border-0">
     <div><div className="text-sm text-slate-200">{label}</div>{desc&&<div className="text-xs text-slate-500 mt-0.5 leading-relaxed">{desc}</div>}</div>
-    <button onClick={()=>set(!on)} className={`shrink-0 w-10 h-[22px] rounded-full transition-colors relative ${on?'bg-emerald-500':'bg-slate-700'}`}><span className={`absolute top-[3px] w-4 h-4 bg-white rounded-full transition-all ${on?'left-[21px]':'left-[3px]'}`}/></button>
+    <button disabled={disabled} role="switch" aria-checked={on} aria-label={label} onClick={()=>set(!on)} className={`shrink-0 w-10 h-[22px] rounded-full transition-colors relative disabled:opacity-50 disabled:cursor-wait ${on?'bg-emerald-500':'bg-slate-700'}`}><span className={`absolute top-[3px] w-4 h-4 bg-white rounded-full transition-all ${on?'left-[21px]':'left-[3px]'}`}/></button>
   </div>;
 }
 function Field({label,hint,children}:{label:string;hint?:string;children:any}){
@@ -166,7 +166,7 @@ const BUBBLE_STATES:{id:BubbleState;label:string;desc:string}[]=[
   {id:'awaiting_approval',label:'awaiting_approval',desc:'expands: summary + risk + Approve / Stop'},
   {id:'halted',label:'error / stopped',desc:'message + Dismiss (auto-clears in 12 s)'},
 ];
-function OverlayPane({b,setBubble,bubbleState,hostConnected,hostInfo,warmInfo,onWarmNow,onReset,os,llamaConnected}:{b:BubbleConfig;setBubble:(x:Partial<BubbleConfig>)=>void;bubbleState:BubbleState;hostConnected:boolean;hostInfo:any;warmInfo:string;onWarmNow:()=>void;onReset:()=>void;os?:string;llamaConnected:boolean}){
+function OverlayPane({b,setBubble,bubbleState,hostConnected,hostInfo,warmInfo,onWarmNow,onReset,os,llamaConnected,native}:{b:BubbleConfig;setBubble:(x:Partial<BubbleConfig>)=>void;bubbleState:BubbleState;hostConnected:boolean;hostInfo:any;warmInfo:string;onWarmNow:()=>void;onReset:()=>void;os?:string;llamaConnected:boolean;native?:boolean}){
   const exOver=windowsExStyle({clickThrough:false}); const exOut=windowsExStyle({clickThrough:true});
   const x11=linuxOverlayPlan({XDG_SESSION_TYPE:'x11'}); const wl=linuxOverlayPlan({XDG_SESSION_TYPE:'wayland'});
   const hex=(n:number)=>'0x'+n.toString(16).padStart(8,'0').toUpperCase();
@@ -180,7 +180,7 @@ function OverlayPane({b,setBubble,bubbleState,hostConnected,hostInfo,warmInfo,on
   const download=()=>{ const blob=new Blob([JSON.stringify(overlayHostConfig(b),null,2)],{type:'application/json'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='canopy-overlay.json'; a.click(); };
   return <div>
     <h3 className="text-base font-semibold text-white">Overlay Bubble</h3>
-    <p className="text-xs text-slate-500 mt-1 leading-relaxed">A toggleable, non-blocking bubble. In this app it docks into a <b className="text-slate-300">reserved edge rail</b> — a layout strip that pushes content aside, so it can never cover the Practice Desktop / canvas. With the optional OS overlay host it becomes a real always-on-top, non-activating, click-through window instead.</p>
+    <p className="text-xs text-slate-500 mt-1 leading-relaxed">{native?'Off by default. Turning it on creates a second transparent, always-on-top Tauri window only when needed; the Windows/X11 margin is click-through outside the pill. Wayland falls back to an in-app reserved rail.':'In browser/developer mode the bubble uses a reserved edge rail that pushes content aside instead of covering the Practice Canvas.'}</p>
     <Toggle on={b.enabled} set={v=>setBubble({enabled:v})} label="Show overlay bubble" desc="Off = no rail, no window. Push-to-talk and the kill-switch keep working from the keyboard and the dock."/>
     <div className="text-[11px] text-slate-500 bg-slate-900 border border-slate-800 rounded-lg p-2.5 mb-1">State readout only — the bubble is a status display, not a simulation control.</div>
     <Field label="Docked edge" hint="Drag the bubble's grip to any edge — it snaps and the position is saved locally.">
@@ -190,7 +190,7 @@ function OverlayPane({b,setBubble,bubbleState,hostConnected,hostInfo,warmInfo,on
       <span className="flex items-center gap-3"><input type="range" min={0} max={1} step={0.01} value={b.offset} onChange={e=>setBubble({offset:+e.target.value})} className="flex-1"/><button onClick={onReset} className="text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1.5 rounded-lg flex items-center gap-1"><RotateCcw size={12}/> Reset</button></span>
     </Field>
     <Field label="Auto-dock after idle (seconds)" hint="Collapses to a thin edge sliver after this long with no activity (default 15; 0 = never). Hover, listening, planning and approvals wake it."><input type="number" min={0} max={600} className={inp} value={b.autoDockSec} onChange={e=>setBubble({autoDockSec:+e.target.value})}/></Field>
-    <Toggle on={b.autoHideFullscreen} set={v=>setBubble({autoHideFullscreen:v})} label="Auto-hide during fullscreen apps / games" desc="This browser build can only see Canopy's own fullscreen. Fullscreen games/apps are detected by the OS host (Windows: SHQueryUserNotificationState · X11: _NET_WM_STATE_FULLSCREEN · Wayland: not detectable). A pending approval stays pending while hidden."/>
+    <Toggle on={b.autoHideFullscreen} set={v=>setBubble({autoHideFullscreen:v})} label="Auto-hide during fullscreen apps / games" desc="The native Windows host checks SHQueryUserNotificationState; on Linux, fullscreen detection is limited to Canopy's own page. A pending approval remains pending while the bubble is hidden."/>
     <Toggle on={b.warmPrefix} set={v=>setBubble({warmPrefix:v})} label="Warm KV / prompt prefix on llama-server" desc="Pre-fills the planner's static system prompt (slot 0, cache_prompt) when llama-server pairs and when push-to-talk is pressed, so the first plan skips it. Real reuse is reported from the server's own timings.cache_n."/>
     <div className="mt-1 mb-2 text-[11px] bg-slate-900 border border-slate-800 rounded-lg p-2.5 flex items-center gap-2 flex-wrap">
       <span className={warmInfo?'text-amber-300':'text-slate-500'}>{warmInfo||(llamaConnected?'Not warmed yet.':'No llama-server paired — Ollama/LM Studio manage their own cache (Ollama keep_alive is set to 30m).')}</span>
@@ -203,12 +203,12 @@ function OverlayPane({b,setBubble,bubbleState,hostConnected,hostInfo,warmInfo,on
     <div className="text-[11px] text-slate-500 mt-1.5">Now: <b className="text-slate-300">{stateLabel({state:bubbleState,haltKind:null})}</b>. Approve / Stop buttons never take keyboard focus. Kill (<span className="mono">Ctrl+Alt+Shift+X</span>) works from every state.</div>
 
     <div className={`mt-4 rounded-xl border p-3 text-xs ${hostConnected?'border-emerald-700/50 bg-emerald-950/20':'border-slate-800 bg-slate-900'}`}>
-      <div className="flex items-center gap-2"><span className={`w-2 h-2 rounded-full ${hostConnected?'bg-emerald-400':'bg-slate-600'}`}/><b className="text-slate-100">OS overlay host: {hostConnected?'connected':'not running'}</b>{os&&<span className="ml-auto text-slate-500">detected OS: {os}</span>}</div>
+      <div className="flex items-center gap-2"><span className={`w-2 h-2 rounded-full ${hostConnected?'bg-emerald-400':'bg-slate-600'}`}/><b className="text-slate-100">Native overlay: {hostConnected?(hostInfo?.overlayAvailable===false?'in-app rail fallback':'ready (opt-in)'):'browser rail only'}</b>{os&&<span className="ml-auto text-slate-500">detected OS: {os}</span>}</div>
       {hostConnected?<div className="mt-1.5 space-y-1 text-slate-400">
         <div>Applied ex-style: <span className="mono text-emerald-300">{hostInfo?.exStyle||'n/a on this OS'}</span></div>
         {(hostInfo?.diagnostics||[]).map((d:string)=><div key={d} className="text-amber-300">⚠ {d}</div>)}
         <div>Fullscreen app: <b className="text-slate-200">{hostInfo?.fullscreenApp==null?'unknown':hostInfo.fullscreenApp?'yes — bubble hidden':'no'}</b></div>
-      </div>:<p className="mt-1.5 text-slate-500 leading-relaxed">This page is running in a normal browser, so the docked in-app rail is used. Run <span className="mono text-slate-300">overlay-host/</span> (Electron) for the real window flags below.</p>}
+      </div>:<p className="mt-1.5 text-slate-500 leading-relaxed">Browser/developer mode uses the in-app rail. Install the Tauri desktop app for an optional OS overlay window.</p>}
     </div>
 
     <div className="text-sm text-slate-200 mt-4">Windows window flags</div>
@@ -222,7 +222,7 @@ function OverlayPane({b,setBubble,bubbleState,hostConnected,hostInfo,warmInfo,on
       <div className="text-emerald-300">X11 — placement reliable: {String(x11.placementReliable)}. {x11.diagnostics[0]}</div>
       {wl.diagnostics.map(d=><div key={d} className="text-amber-300">Wayland — {d}</div>)}
     </div>
-    <button onClick={download} className="mt-4 text-xs bg-cyan-700 hover:bg-cyan-600 text-white px-3 py-1.5 rounded-lg">Download overlay-host config (canopy-overlay.json)</button>
+    <button onClick={download} className="mt-4 text-xs bg-cyan-700 hover:bg-cyan-600 text-white px-3 py-1.5 rounded-lg">Download overlay geometry reference (JSON)</button>
   </div>;
 }
 
@@ -238,6 +238,8 @@ interface Props{
   onTestProcess?:(proc:ProcessId,cfg:ProcessAiConfig)=>Promise<string>;
   onClearHistory?:()=>void; daemonTokenMem?:boolean; initialTab?:string; onTab?:(tab:string)=>void;
   linkedPath?:string;
+  /** Tauri desktop app: native autostart + auto-paired daemon. Absent/false in the browser build. */
+  native?:boolean; autostartEnabled?:boolean; autostartBusy?:boolean; onSetAutostart?:(v:boolean)=>void; onSetDryRun?:(v:boolean)=>void;
 }
 
 export default function SettingsModal(p:Props){
@@ -262,14 +264,18 @@ export default function SettingsModal(p:Props){
         <Toggle on={s.confirmTranscript} set={v=>p.set({confirmTranscript:v})} label="Confirm transcript before sending" desc="Push-to-talk transcript appears in the dock input for editing before dispatch."/>
         <Toggle on={s.ptConfirmed} set={v=>p.set({ptConfirmed:v})} label="Push-to-talk transcript confirmation" desc="Required for voice commands. Off = voice text is staged, never auto-executed."/>
         <Toggle on={s.uiSounds} set={v=>p.set({uiSounds:v})} label="UI sounds" desc="Short WebAudio tick on approve and kill. Off by default."/>
+        {p.native?<>
+          <Toggle on={!!p.autostartEnabled} disabled={!!p.autostartBusy} set={v=>p.onSetAutostart?.(v)} label="Start Canopy on boot" desc="Registers a native autostart entry (Windows Run key / Linux .desktop autostart). The daemon starts automatically with Canopy, never as a separate boot service."/>
+          <Toggle on={s.closeToTray} set={v=>p.set({closeToTray:v})} label="Close to system tray" desc="On: the window's close button hides it, leaving the daemon and global kill-switch active. Off: close quits and cleanly stops the daemon. Tray › Quit always quits."/>
+        </>:
         <div className="flex items-start justify-between gap-4 py-2.5 border-b border-slate-800/70">
-          <div><div className="text-sm text-slate-200">Start daemon on boot</div><div className="text-xs text-slate-500 mt-0.5 leading-relaxed">Not supported: a web page cannot register a boot entry. The minimal daemon has no installer; start it yourself (<span className="mono">node daemon/index.mjs</span>).</div></div>
-          <button disabled className="shrink-0 text-[10px] font-semibold px-2 py-1 rounded-md border border-slate-700 text-slate-500 cursor-not-allowed" title="Requires a desktop installer — not available">Requires Desktop Daemon</button>
-        </div>
+          <div><div className="text-sm text-slate-200">Start daemon on boot</div><div className="text-xs text-slate-500 mt-0.5 leading-relaxed">Not supported: a web page cannot register a boot entry. Install the Canopy desktop app (Tauri) for native autostart, or start the daemon yourself (<span className="mono">node daemon/index.mjs</span>).</div></div>
+          <button disabled className="shrink-0 text-[10px] font-semibold px-2 py-1 rounded-md border border-slate-700 text-slate-500 cursor-not-allowed" title="Requires the Canopy desktop app (Tauri) — not available in a browser">Requires Desktop App</button>
+        </div>}
       </div>;
       case 'shortcuts': return <div>
-        <h3 className="text-base font-semibold text-white">Shortcuts</h3><p className="text-xs text-slate-500 mt-1">In the browser build the hotkeys are captured by keydown while Canopy is focused. With the OS overlay host running, the overlay host registers the push-to-talk key and the kill-switch as OS-global shortcuts.</p>
-        <Field label="Push-to-talk" hint="Press the combo you want (while Settings › Shortcuts is open), or type it like Alt+Space / Ctrl+Shift+Space. The overlay host registers it as a global shortcut; Windows may reserve Alt+Space."><div className="flex gap-2"><input className={inp} value={s.pttKey} readOnly onKeyDown={e=>{ const k=e.key===' '?'Space':e.key.length===1?e.key.toUpperCase():e.key; if(e.key==='Tab') return; e.preventDefault(); const c2=[e.ctrlKey?'Ctrl':null,e.altKey?'Alt':null,e.shiftKey?'Shift':null,e.metaKey?'Meta':null,k].filter(Boolean).join('+'); p.set({pttKey:c2}); }}/><button type="button" onClick={()=>p.set({pttKey:'Alt+Space'})} className="text-xs bg-slate-800 border border-slate-700 hover:bg-slate-700 rounded-lg px-2.5 shrink-0">Reset</button></div></Field>
+        <h3 className="text-base font-semibold text-white">Shortcuts</h3><p className="text-xs text-slate-500 mt-1">{p.native?'Tauri registers the kill-switch and your push-to-talk key as OS-global shortcuts even when Canopy is unfocused or minimized. Windows reserves Alt+Space for the system menu; choose another combo if registration fails.':'In browser/developer mode shortcuts work only while the page is focused. Install Canopy for OS-global shortcuts.'}</p>
+        <Field label="Push-to-talk" hint="Press the combo you want (while Settings › Shortcuts is open). The native host registers it globally; Windows may reserve Alt+Space."><div className="flex gap-2"><input className={inp} value={s.pttKey} readOnly onKeyDown={e=>{ const k=e.key===' '?'Space':e.key.length===1?e.key.toUpperCase():e.key; if(e.key==='Tab') return; e.preventDefault(); const c2=[e.ctrlKey?'Ctrl':null,e.altKey?'Alt':null,e.shiftKey?'Shift':null,e.metaKey?'Meta':null,k].filter(Boolean).join('+'); p.set({pttKey:c2}); }}/><button type="button" onClick={()=>p.set({pttKey:'Alt+Space'})} className="text-xs bg-slate-800 border border-slate-700 hover:bg-slate-700 rounded-lg px-2.5 shrink-0">Reset</button></div></Field>
         <Field label="Emergency kill-switch" hint="Cancels queue, releases stuck modifiers, kills in-flight inference. Cannot be unbound."><input className={inp} value={s.killKey} readOnly/></Field>
         {p.hostInfo?.hotkeys&&<div className="mt-2 text-[11px] text-slate-500">OS shortcuts: push-to-talk <b className={p.hostInfo.hotkeys.ptt?'text-emerald-300':'text-amber-300'}>{p.hostInfo.hotkeys.ptt?'registered':'NOT registered'}</b> · kill-switch <b className={p.hostInfo.hotkeys.kill?'text-emerald-300':'text-amber-300'}>{p.hostInfo.hotkeys.kill?'registered':'NOT registered'}</b></div>}
         <div className="mt-3 space-y-2 text-sm">
@@ -279,28 +285,29 @@ export default function SettingsModal(p:Props){
       </div>;
       case 'general': return <div>
         <h3 className="text-base font-semibold text-white">General — Desktop Agent</h3><p className="text-xs text-slate-500 mt-1">Fail-closed defaults. Dangerous actions always need explicit approval (see Router tests).</p>
-        <Toggle on={s.dryRunDefault} set={v=>p.set({dryRunDefault:v})} label="--dry-run by default" desc="Actions are rehearsed on the Practice Canvas / logged as WOULD-EXECUTE until you turn this off and approve."/>
+        <Toggle on={s.dryRunDefault} set={v=>p.native?p.onSetDryRun?.(v):p.set({dryRunDefault:v})} label="--dry-run by default" desc="ON at every desktop launch. Actions are rehearsed / logged as WOULD-EXECUTE until you explicitly turn this off; the daemon confirms the same state."/>
         <Toggle on={s.confirmMultiStep} set={v=>p.set({confirmMultiStep:v})} label="Ask for approval before multi-step LLM tasks" desc="Runs the router and waits for Approve before the planner runs. The plan itself is rehearsed on the Practice Canvas; native execution needs the daemon."/>
         <Field label="Auto-approve rules" hint="One keyword per line (a rule must match a command that already passed the danger check, which needs the word itself — e.g. 'powershell' for a PowerShell command). Matches skip a soft gate — deletion, passwords & financial actions can never be auto-approved."><textarea className={inp} rows={3} value={s.autoApproveRules} onChange={e=>{p.set({autoApproveRules:e.target.value}); p.onDaemonSettings?.({rules:e.target.value.split('\n')});}} placeholder={'powershell\ndownload template'}/></Field>
       </div>;
       case 'daemon': return <div>
-        <h3 className="text-base font-semibold text-white">Daemon & Pairing</h3><p className="text-xs text-slate-500 mt-1 leading-relaxed">Two separate things: <b className="text-slate-300">local backends</b> (Ollama / LM Studio / llama-server) answer model requests; the <b className="text-slate-300">Canopy daemon</b> (<span className="mono">node daemon/index.mjs</span>, loopback only, token required) adds SQLite history, retention, the HF token in the Windows credential store, and allow-listed hotkeys on Windows. Without the daemon, Canopy still works: history stays in this browser and actions are rehearsed on the Practice Canvas.</p>
-        <Toggle on={s.daemonAutoPair} set={v=>p.set({daemonAutoPair:v})} label="Probe local backends on launch" desc="At startup Canopy probes Ollama / LM Studio / llama-server once (and the daemon when a token is set). If none answers it stays fail-closed with a 'Backend not connected' badge and 'Daemon not paired' — no error banner. The model backends are probed directly; if browser CORS blocks them, a paired daemon proxies them."/>
-        <Field label="Canopy daemon endpoint" hint="Loopback only. The frontend sends the pairing token as an Authorization: Bearer header.">
-          <input className={inp} value={s.daemon||'http://127.0.0.1:8765'} onChange={e=>p.set({daemon:e.target.value})}/>
-        </Field>
-        <Field label="Daemon pairing token" hint="Run `node daemon/index.mjs pair` to print it. Kept in this tab's memory only (never localStorage, never SQLite)."><input type="password" className={inp} value={s.daemonToken} onChange={e=>p.set({daemonToken:e.target.value})} placeholder="Paste the token from `node daemon/index.mjs pair`"/></Field>
-        <Toggle on={s.daemonDryRun} set={v=>{p.set({daemonDryRun:v}); p.onDaemonSettings?.({dryRun:v});}} label="Daemon --dry-run (no OS input)" desc="ON by default in the daemon too. OFF = the daemon may send allow-listed hotkeys on Windows; other actions are still refused by the daemon."/>
+        <h3 className="text-base font-semibold text-white">Daemon & Pairing</h3>
+        {p.native?<div className="mt-2 text-xs text-slate-400 leading-relaxed bg-slate-900 border border-slate-800 p-3 rounded-xl">Canopy automatically launches its bundled, dependency-free Node/SQLite daemon on <span className="mono">127.0.0.1:8765</span>. Rust generates a fresh per-session token in memory and pairs this WebView automatically; no browser tab, Node install, pasted token or manual command is required. {p.daemonStatus?.paired?<b className="text-emerald-300">Daemon paired.</b>:<b className="text-amber-300">Not paired — verify port 8765 is free and restart Canopy.</b>}</div>:<>
+          <p className="text-xs text-slate-500 mt-1 leading-relaxed">Browser/developer mode: run the loopback daemon separately and paste its pairing token. The standalone desktop app does this automatically.</p>
+          <Toggle on={s.daemonAutoPair} set={v=>p.set({daemonAutoPair:v})} label="Probe local backends on launch" desc="Ollama / LM Studio / llama-server are optional; deterministic routing works without a model. A paired daemon can proxy local model requests when browser CORS blocks them."/>
+          <Field label="Canopy daemon endpoint" hint="Loopback only. The pairing token is an Authorization: Bearer header."><input className={inp} value={s.daemon||'http://127.0.0.1:8765'} onChange={e=>p.set({daemon:e.target.value})}/></Field>
+          <Field label="Daemon pairing token" hint="Run `node daemon/index.mjs pair` in browser/developer mode only. Kept in this tab's memory (never localStorage or SQLite)."><input type="password" className={inp} value={s.daemonToken} onChange={e=>p.set({daemonToken:e.target.value})} placeholder="Paste developer-mode token"/></Field>
+        </>}
+        <Toggle on={s.daemonDryRun} set={v=>{ if(p.native) p.onSetDryRun?.(v); else {p.set({daemonDryRun:v}); p.onDaemonSettings?.({dryRun:v});} }} label="Daemon --dry-run (no OS input)" desc="Desktop: ON every launch; can turn OFF only with a registered global kill-switch. Actions still require allow-list validation and hard-gate approvals."/>
         <Field label="Ollama endpoint"><input className={inp} value={s.ollama} onChange={e=>p.set({ollama:e.target.value})}/></Field>
         <Field label="LM Studio endpoint"><input className={inp} value={s.lmstudio} onChange={e=>p.set({lmstudio:e.target.value})}/></Field>
         <Field label="llama-server endpoint" hint="Launch: llama-server -m model.gguf -ngl 99 --port 8080"><input className={inp} value={s.llama} onChange={e=>p.set({llama:e.target.value})}/></Field>
         <div className="mt-3 flex items-center justify-between bg-slate-900 border border-slate-800 rounded-xl p-3">
-          <div className="text-sm">{p.daemonStatus?.connected?<span className="text-emerald-300 flex items-center gap-2"><BadgeCheck size={16}/> Daemon connected {p.daemonStatus.paired?'· token ok':'· token required'}</span>:<span className="text-slate-300 flex items-center gap-2"><AlertTriangle size={16} className="text-amber-400"/> Daemon not running — browser history + Practice Canvas only</span>}</div>
+          <div className="text-sm">{p.daemonStatus?.connected?<span className="text-emerald-300 flex items-center gap-2"><BadgeCheck size={16}/> Daemon connected {p.daemonStatus.paired?'· token ok':'· token required'}</span>:<span className="text-slate-300 flex items-center gap-2"><AlertTriangle size={16} className="text-amber-400"/> {p.native?'Daemon not paired — check port 8765 and restart Canopy':'Daemon not running — browser history + Practice Canvas only'}</span>}</div>
           <button onClick={p.onPairDaemon} className="bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium px-3 py-1.5 rounded-lg">Check / Re-probe</button>
         </div>
-        <button onClick={()=>{const b=new Blob([`canopy — local backends:\n  ollama serve            (${s.ollama})\n  LM Studio → Start Server  (${s.lmstudio})\n  llama-server -m <model.gguf> -ngl 99 -a <model-id> --port 8080  (${s.llama})\n\ncanopy daemon (Node >= 22, no installs):\n  node daemon/index.mjs           # starts on ${s.daemon||'http://127.0.0.1:8765'}\n  node daemon/index.mjs pair      # prints the loopback token to paste above`],{type:'text/plain'});const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='canopy-daemon.txt';a.click();}} className="mt-3 text-xs text-cyan-300 hover:underline">Download daemon start card (.txt)</button>
+        {!p.native&&<button onClick={()=>{const b=new Blob([`canopy — local backends:\n  ollama serve            (${s.ollama})\n  LM Studio → Start Server  (${s.lmstudio})\n  llama-server -m <model.gguf> -ngl 99 -a <model-id> --port 8080  (${s.llama})\n\ncanopy daemon (Node >= 22, no installs):\n  node daemon/index.mjs           # starts on ${s.daemon||'http://127.0.0.1:8765'}\n  node daemon/index.mjs pair      # prints the loopback token to paste above`],{type:'text/plain'});const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='canopy-daemon.txt';a.click();}} className="mt-3 text-xs text-cyan-300 hover:underline">Download daemon start card (.txt)</button>}
       </div>;
-      case 'overlay': return <OverlayPane b={p.bubble} setBubble={p.setBubble} bubbleState={p.bubbleState} hostConnected={p.hostConnected} hostInfo={p.hostInfo} warmInfo={p.warmInfo} onWarmNow={p.onWarmNow} onReset={p.onResetBubble} os={p.hw?.os} llamaConnected={(p.backendProbe||[]).some((x:any)=>x.id==='llama'&&x.status==='connected')}/>;
+      case 'overlay': return <OverlayPane b={p.bubble} setBubble={p.setBubble} bubbleState={p.bubbleState} hostConnected={p.hostConnected} hostInfo={p.hostInfo} warmInfo={p.warmInfo} onWarmNow={p.onWarmNow} onReset={p.onResetBubble} os={p.hw?.os} native={p.native} llamaConnected={(p.backendProbe||[]).some((x:any)=>x.id==='llama'&&x.status==='connected')}/>;
       case 'developer': return <div>
         <h3 className="text-base font-semibold text-white">Developer</h3>
         <Toggle on={s.rawLogs} set={v=>p.set({rawLogs:v})} label="Raw logs" desc="Show verbatim probe / backend / router logs in Console & Playground."/>
@@ -348,16 +355,16 @@ export default function SettingsModal(p:Props){
         <ProcessAiPanel proc="stt" s={s} set={p.set} backendProbe={p.backendProbe} onTestProcess={p.onTestProcess}/>
       </div>;
       case 'llm': return <div>
-        <div className="flex items-start justify-between gap-3"><div><h3 className="text-base font-semibold text-white">Language Model — Hugging Face GGUF</h3><p className="text-xs text-slate-500 mt-1">Catalog filtered for ≤4 GB VRAM (Ryzen 5 5600H / RX 6500M target). Switching the active model updates the telemetry strip.</p></div></div>
+        <div className="flex items-start justify-between gap-3"><div><h3 className="text-base font-semibold text-white">Language Model — Hugging Face GGUF</h3><p className="text-xs text-slate-500 mt-1">Catalog filtered for ≤4 GB VRAM (Ryzen 5 5600H / RX 6500M target). “Use” selects a backend preference; it does not install or load a GGUF.</p></div></div>
 
         <div className="mt-4 bg-slate-900 border border-slate-800 rounded-xl p-3 space-y-2.5">
           <div className="flex items-center gap-2 text-sm"><KeyRound size={15} className="text-cyan-300"/><span className="font-medium">Hugging Face connection</span>
-            {p.hfUser?<span className="ml-auto text-xs text-emerald-300 flex items-center gap-1"><CheckCircle2 size={13}/> {p.hfUser.name||p.hfUser.fullname||'connected'}{p.hfUser.email?' · '+p.hfUser.email:''}</span>:<span className="ml-auto text-xs text-slate-500">Not connected</span>}
+            {p.hfUser?<span className={`ml-auto text-xs flex items-center gap-1 ${p.hfUser.validated===false?'text-amber-300':'text-emerald-300'}`}><CheckCircle2 size={13}/> {p.hfUser.validated===false?'Saved · unverified':(p.hfUser.name||p.hfUser.fullname||'connected')}{p.hfUser.validated!==false&&p.hfUser.email?' · '+p.hfUser.email:''}</span>:<span className="ml-auto text-xs text-slate-500">Not connected</span>}
           </div>
           {!p.hfUser ? <div className="flex gap-2"><input type="password" className={inp} value={p.hfTokenInput} onChange={e=>p.setHfTokenInput(e.target.value)} placeholder="hf_… token (memory-only here; OS keychain in desktop)"/><button disabled={p.hfBusy||!p.hfTokenInput.trim()} onClick={p.onHfConnect} className="shrink-0 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white text-sm px-3 rounded-lg">{p.hfBusy?'Checking…':'Connect'}</button></div>
-          : <div className="flex items-center gap-2 text-xs text-slate-400">Token stored masked{p.daemonStatus?.connected&&p.daemonStatus.paired?' (daemon: Windows credential store)':''}. <span className="mono bg-slate-800 rounded px-2 py-1">{p.hfUser._masked||maskToken(p.hfTokenInput||'hf_••••••••')}</span><button onClick={p.onHfDisconnect} className="ml-auto text-red-300 hover:underline flex items-center gap-1"><Trash2 size={13}/> Disconnect</button></div>}
-            <p className="text-[11px] text-slate-500 leading-relaxed">Validated live against <span className="mono">GET https://huggingface.co/api/whoami-v2</span>. Raw token is never rendered or logged. {p.daemonStatus?.connected&&p.daemonStatus.paired?<>With the daemon connected the token is also stored in the Windows Credential Manager (Linux/macOS keychains are not implemented in the minimal daemon).</>:<>In this browser build the token is kept in memory only — connect the daemon and click Connect to store it in the Windows credential store.</>} <a className="text-cyan-300 hover:underline" href="https://huggingface.co/settings/tokens" target="_blank" rel="noreferrer">Create a read token ↗</a></p>
-          <div className="flex gap-2 text-[11px] text-slate-500"><span className="bg-slate-800 rounded px-2 py-1 mono">daemon: POST /api/hf/connect</span><span className="bg-slate-800 rounded px-2 py-1 mono">GET /api/hf/status</span><span className="bg-slate-800 rounded px-2 py-1 mono">POST /api/hf/disconnect</span></div>
+          : <div className="flex items-center gap-2 text-xs text-slate-400">Token stored masked{p.native?' (native OS keychain)':p.daemonStatus?.connected&&p.daemonStatus.paired?' (daemon: Windows Credential Manager)':''}. <span className="mono bg-slate-800 rounded px-2 py-1">{p.hfUser._masked||maskToken(p.hfTokenInput||'hf_••••••••')}</span><button onClick={p.onHfDisconnect} className="ml-auto text-red-300 hover:underline flex items-center gap-1"><Trash2 size={13}/> Disconnect</button></div>}
+            <p className="text-[11px] text-slate-500 leading-relaxed">Validated live against <span className="mono">GET https://huggingface.co/api/whoami-v2</span>. Raw token is never rendered or logged. {p.native?<>The desktop app saves it only in your OS keychain (Windows Credential Manager / Linux Secret Service); no JSON or SQLite copy. If no keychain is available, saving fails closed.</>:p.daemonStatus?.connected&&p.daemonStatus.paired?<>Browser/developer mode can store it in the daemon's Windows Credential Manager.</>:<>Browser/developer mode keeps it in memory only.</>} <a className="text-cyan-300 hover:underline" href="https://huggingface.co/settings/tokens" target="_blank" rel="noreferrer">Create a read token ↗</a></p>
+          <div className="flex gap-2 text-[11px] text-slate-500">{p.native?<span className="bg-slate-800 rounded px-2 py-1 mono">Rust keyring + paired daemon: POST /api/hf/validate</span>:<><span className="bg-slate-800 rounded px-2 py-1 mono">daemon: POST /api/hf/connect</span><span className="bg-slate-800 rounded px-2 py-1 mono">GET /api/hf/status</span><span className="bg-slate-800 rounded px-2 py-1 mono">POST /api/hf/disconnect</span></>}</div>
         </div>
 
         <div className="mt-4 flex items-center justify-between text-xs text-slate-400"><span>VRAM budget: <b className="text-slate-100">{s.vramBudgetGB} GB</b> · GPU offload: <b className="text-slate-100">{s.ngl}</b></span><input type="range" min={2} max={8} step={0.5} value={s.vramBudgetGB} onChange={e=>p.set({vramBudgetGB:+e.target.value})} className="w-36"/></div>
@@ -385,19 +392,19 @@ export default function SettingsModal(p:Props){
                   </div>}
                 </div>
                 <div className="flex flex-col gap-1.5 shrink-0">
-                  <button onClick={()=>p.set({activeModelId:m.id})} className={`text-xs px-2.5 py-1.5 rounded-lg border ${active?'bg-emerald-600 border-emerald-500 text-white':'bg-slate-800 border-slate-700 hover:bg-slate-700'}`}>{active?'Active':'Use'}</button>
-                  {!dl||dl.state==='error'||dl.state==='cancelled'||dl.state==='complete' ? <button onClick={()=>p.onDownload(m)} className="text-xs px-2.5 py-1.5 rounded-lg bg-cyan-700 hover:bg-cyan-600 text-white flex items-center gap-1"><Download size={12}/>{dl?.state==='complete'?'Re-download':'Download'}</button>:null}
+                  <button onClick={()=>p.set({activeModelId:m.id})} className={`text-xs px-2.5 py-1.5 rounded-lg border ${active?'bg-emerald-600 border-emerald-500 text-white':'bg-slate-800 border-slate-700 hover:bg-slate-700'}`}>{active?'Selected':'Use'}</button>
+                  {!dl||['error','cancelled','complete','unverified','idle'].includes(dl.state) ? <button onClick={()=>p.onDownload(m)} className="text-xs px-2.5 py-1.5 rounded-lg bg-cyan-700 hover:bg-cyan-600 text-white flex items-center gap-1"><Download size={12}/>{dl?.state==='complete'?'Verify again':'Download'}</button>:null}
                   {dl?.state==='downloading'&&<button onClick={()=>p.onPauseDownload(m.id)} className="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 flex items-center gap-1"><Pause size={12}/>Pause</button>}
                   {dl?.state==='paused'&&<button onClick={()=>p.onResumeDownload(m)} className="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 flex items-center gap-1"><Play size={12}/>Resume</button>}
                   {dl&&(dl.state==='downloading'||dl.state==='paused')&&<button onClick={()=>p.onCancelDownload(m.id)} className="text-xs px-2.5 py-1.5 rounded-lg bg-red-900/60 border border-red-800 text-red-200 flex items-center gap-1"><Square size={12}/>Cancel</button>}
-                  <button onClick={()=>p.onVerifySha(m)} className="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:bg-slate-700" title="Hash a test chunk with real WebCrypto SHA-256">Verify SHA-256</button>
+                  <button onClick={()=>p.onVerifySha(m)} className="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:bg-slate-700" title="Hash the complete on-disk GGUF and compare with the Hugging Face LFS SHA-256">Verify SHA-256</button>
                   <a href={hfResolveUrl(m)} target="_blank" rel="noreferrer" className="text-[11px] text-cyan-300 hover:underline text-center">Direct file ↗</a>
                 </div>
               </div>
             </div>;
           })}
         </div>
-        <p className="text-[11px] text-slate-500 mt-3 leading-relaxed">Downloads use HTTP <span className="mono">Range: bytes=N-</span> resume: a 206 answer is checked (Content-Range must start at the next byte) before anything is appended, so a 200 answer is refused instead of corrupting the file. Bytes go to the browser's private file storage (OPFS) when available, so multi-GB files are not held in memory. On completion the REAL file bytes are hashed (SHA-256) and compared with the HF LFS hash from the model API. Large Hugging Face downloads may still be blocked by CORS in a browser — use “Direct file ↗” + the daemon's history/keychain for the rest. <span className="text-slate-400">Active now: <b className="text-emerald-300">{activeModel.name}</b></span></p>
+        <p className="text-[11px] text-slate-500 mt-3 leading-relaxed">Downloads use HTTP <span className="mono">Range: bytes=N-</span> resume: a 206 answer is checked (Content-Range must start at the next byte) before anything is appended; 200 on resume is refused. {p.native?'The bundled daemon streams bytes straight to a private .part file (no multi-GB WebView buffer) and incrementally hashes the actual file before giving it a .gguf name. Only an HF LFS SHA-256 match auto-selects the downloaded model.':'Browser/developer mode uses OPFS when available. A browser may block Hugging Face via CORS; install the desktop app for native disk streaming.'} <span className="text-slate-400">Selected backend preference: <b className="text-emerald-300">{activeModel.name}</b> (not proof it is installed or serving)</span></p>
       </div>;
       case 'vision': return <div>
         <h3 className="text-base font-semibold text-white">Vision & Screen Guide</h3><p className="text-xs text-slate-500 mt-1">Live capture is adaptive 1–3 FPS (fast when the scene changes, idle otherwise). Frames are downscaled to 512–768 px for inference; click overlays map back to full-resolution physical coordinates.</p>
@@ -444,8 +451,8 @@ export default function SettingsModal(p:Props){
         <Field label="History retention (days)" hint="Applied on launch and whenever entries are added: older entries are deleted from this browser's localStorage. With the daemon connected the same value is sent to it and older SQLite rows are deleted there too."><select className={sel} value={s.retentionDays} onChange={e=>{const v=+e.target.value; p.set({retentionDays:v}); p.onDaemonSettings?.({retentionDays:v});}}><option value={7}>7 days</option><option value={30}>30 days</option><option value={90}>90 days</option><option value={365}>1 year</option><option value={0}>Keep until I clear it</option></select></Field>
         <button onClick={p.onClearHistory} className="mt-2 text-xs bg-red-900/60 hover:bg-red-800 border border-red-800 text-red-200 px-3 py-1.5 rounded-lg">Clear history now</button>
         <div className="flex items-start justify-between gap-4 py-2.5 border-b border-slate-800/70">
-          <div><div className={`text-sm ${p.daemonStatus?.connected&&p.daemonStatus.paired?'text-slate-200':'text-slate-500'}`}>Store HF token in OS keychain</div><div className="text-xs text-slate-500 mt-0.5 leading-relaxed">{p.daemonStatus?.connected&&p.daemonStatus.paired?'Daemon paired: stored in the Windows Credential Manager (Linux/macOS keychains not implemented).':'Needs the Canopy daemon. Browser-only: the token stays in memory.'}</div></div>
-          <span className={`shrink-0 text-[10px] font-semibold px-2 py-1 rounded-md border ${p.daemonStatus?.connected&&p.daemonStatus.paired?'border-emerald-800/60 text-emerald-300':'border-slate-700 text-slate-500'}`}>{p.daemonStatus?.connected&&p.daemonStatus.paired?'Daemon keychain':'Requires Desktop Daemon'}</span>
+          <div><div className={`text-sm ${p.daemonStatus?.connected&&p.daemonStatus.paired?'text-slate-200':'text-slate-500'}`}>Store HF token in OS keychain</div><div className="text-xs text-slate-500 mt-0.5 leading-relaxed">{p.native?'Native Rust keyring: Windows Credential Manager or Linux Secret Service. Never stored in JSON/SQLite; unavailable keychain fails closed.':p.daemonStatus?.connected&&p.daemonStatus.paired?'Browser/developer daemon: Windows Credential Manager.':'Browser-only: the token stays in memory.'}</div></div>
+          <span className={`shrink-0 text-[10px] font-semibold px-2 py-1 rounded-md border ${p.daemonStatus?.connected&&p.daemonStatus.paired?'border-emerald-800/60 text-emerald-300':'border-slate-700 text-slate-500'}`}>{p.native?'OS keychain':p.daemonStatus?.connected&&p.daemonStatus.paired?'Daemon keychain':'Browser memory only'}</span>
         </div>
         <div className="flex items-start justify-between gap-4 py-2.5 border-b border-slate-800/70">
           <div><div className="text-sm text-slate-200">Anonymous usage telemetry</div><div className="text-xs text-slate-500 mt-0.5 leading-relaxed">Not implemented: Canopy sends no telemetry anywhere.</div></div>

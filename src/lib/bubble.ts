@@ -1,6 +1,6 @@
-// Canopy overlay bubble — pure logic shared by (a) the in-app docked edge pill and
-// (b) the optional OS overlay host (overlay-host/). Everything here is deterministic
-// and covered by the live self-tests in tests.ts.
+// Canopy overlay bubble — pure logic shared by (a) the in-app docked edge rail
+// and (b) the optional second Tauri WebView. Geometry is parity-checked against
+// the plain-Node reference fixture; no Electron runtime is involved.
 
 export type BubbleState = 'idle' | 'listening' | 'planning' | 'awaiting_approval' | 'halted';
 export type HaltKind = 'error' | 'stopped';
@@ -225,11 +225,11 @@ export function linuxOverlayPlan(env: { XDG_SESSION_TYPE?: string; WAYLAND_DISPL
   const session = detectSession(env);
   const diagnostics: string[] = [];
   if (session === 'wayland') {
-    diagnostics.push('Wayland session: Electron documents alwaysOnTop as unsupported and window positioning/moving without user input as blocked — the compositor may place this overlay as a normal window.');
-    diagnostics.push('Workaround: launch the host under XWayland with --ozone-platform=x11 so edge placement + always-on-top work.');
-    diagnostics.push('Fullscreen-app auto-hide is unavailable on Wayland (no global _NET_WM_STATE access); the in-app pill still hides for its own fullscreen only.');
+    diagnostics.push('Wayland session: Tauri cannot guarantee always-on-top, positioning or click-through; Canopy disables the native overlay and uses its reserved in-app rail.');
+    diagnostics.push('Workaround: log in to an X11 session for a non-focus-stealing native overlay.');
+    diagnostics.push('Fullscreen-app auto-hide is unavailable on Wayland (no global window-state query); the in-app rail still hides for Canopy fullscreen.');
   } else if (session === 'x11') {
-    diagnostics.push('X11 session: alwaysOnTop + focusable:false are honored by EWMH window managers (focusable:false also keeps the window on all workspaces). Fullscreen detection uses xprop — install x11-utils.');
+    diagnostics.push('X11 session: always-on-top and non-focusable overlay flags work with EWMH window managers; desktop-cursor hit testing keeps transparent margins click-through. Other-app fullscreen detection is unavailable.');
   } else {
     diagnostics.push('Session type unknown (no XDG_SESSION_TYPE / WAYLAND_DISPLAY / DISPLAY) — assuming placement may be unreliable.');
   }
@@ -240,7 +240,7 @@ export function linuxOverlayPlan(env: { XDG_SESSION_TYPE?: string; WAYLAND_DISPL
   };
 }
 
-/** JSON the overlay host reads (exported from Settings › Overlay Bubble). */
+/** Exportable geometry/safety reference (the Tauri host reads state directly via invoke/events). */
 export function overlayHostConfig(cfg: BubbleConfig) {
   return {
     version: 1, edge: cfg.edge, offset: cfg.offset, autoDockSec: cfg.autoDockSec, autoHideFullscreen: cfg.autoHideFullscreen,
@@ -270,12 +270,12 @@ export interface CanopyHostBridge {
   sendAction(a: BubbleAction): void;
   onAction(cb: (a: BubbleAction) => void): () => void;
   onHotkey(cb: (k: 'ptt' | 'kill') => void): () => void;
-  onHostInfo(cb: (i: { fullscreenApp: boolean | null; diagnostics: string[]; exStyle?: string; hotkeys?: Record<string, boolean> }) => void): () => void;
+  onHostInfo(cb: (i: { fullscreenApp: boolean | null; diagnostics: string[]; exStyle?: string; hotkeys?: Record<string, boolean>; overlayAvailable?: boolean }) => void): () => void;
   reportPillRect(r: Rect & { edge: Edge; docked: boolean }): void;
   dragEnd(screenX: number, screenY: number): void;
   /** Host snapped + persisted a new edge/offset after a drag, or the user edited the hotkey in Settings. */
   onPosition(cb: (p: { edge: Edge; offset: number; pttKey?: string }) => void): () => void;
-  /** Register the user's push-to-talk hotkey (Electron accelerator, e.g. "Alt+Space"). Returns whether the OS accepted it. */
+  /** Register the user's push-to-talk hotkey (e.g. "Alt+Space"). Returns whether the OS accepted it. */
   setHotkey?(ptt: string): Promise<boolean> | boolean;
 }
 /** App-side (Accelerator) → DOM-form combo ("Alt+Space", "Ctrl+Shift+Space"), the same text the in-app key handler matches. */

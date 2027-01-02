@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Canopy's two local WebViews may listen for native events; sensitive commands verify the calling window label in Rust.",
+  "windows": ["main", "overlay"],
+  "permissions": ["core:default"]
+}

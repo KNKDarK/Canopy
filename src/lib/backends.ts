@@ -36,7 +36,7 @@ export async function probeBackends(customEndpoints:{ollama:string;lmstudio:stri
     probeJson(`${stripSlash(customEndpoints.ollama)}/api/tags`),
     probeJson(`${stripSlash(customEndpoints.lmstudio)}/v1/models`),
     probeJson(`${stripSlash(customEndpoints.llama)}/health`),
-    probeJson(`${d}/api/status`, 900),
+    probeJson(`${d}/api/status`, 900, daemonHeaders(customEndpoints.token)),
   ]);
   const ollamaModels = o.json?.models?.map((x:any)=>x.name) as string[]|undefined;
   const lmModels = l.json?.data?.map((x:any)=>x.id) as string[]|undefined;
@@ -45,7 +45,7 @@ export async function probeBackends(customEndpoints:{ollama:string;lmstudio:stri
   const daemonOk = m.ok && m.json?.name === 'canopy-daemon';
   return [
     {id:'daemon',name:'Canopy daemon',endpoint:d,status:daemonOk?'connected':'unreachable',latencyMs:daemonOk?m.ms:null,
-      detail:daemonOk?`v${m.json.version||'?'} — SQLite history + real OS input${m.json.dryRun!==false?' · dry-run ON':''}${m.json.paired?' · token ok':' · token REQUIRED (401)'}`:`${m.err||'HTTP '+m.status} — start: node daemon/index.mjs`},
+      detail:daemonOk?`v${m.json.version||'?'} — SQLite history + guarded OS input${m.json.dryRun!==false?' · dry-run ON':''}${m.json.paired?' · token ok':' · token REQUIRED (401)'}`:`${m.err||'HTTP '+m.status} — desktop: check port 8765 and restart Canopy`},
     {id:'ollama',name:'Ollama',endpoint:customEndpoints.ollama,status:o.ok?'connected':'unreachable',latencyMs:o.ok?o.ms:null,detail:o.ok?`${ollamaModels?.length??0} model(s) served`:`${o.err||'HTTP '+o.status} — start: ollama serve`,models:ollamaModels},
     {id:'lmstudio',name:'LM Studio',endpoint:customEndpoints.lmstudio,status:l.ok?'connected':'unreachable',latencyMs:l.ok?l.ms:null,detail:l.ok?`${lmModels?.length??0} model(s) loaded`:`${l.err||'HTTP '+l.status} — enable server on :1234`,models:lmModels},
     {id:'llama',name:'llama-server (llama.cpp)',endpoint:customEndpoints.llama,status:llamaOk?'connected':'unreachable',latencyMs:llamaOk?c.ms:null,detail:llamaOk?`status: ${c.json?.status} (-ngl GPU offload)`:`${c.err||'HTTP '+c.status} — launch llama-server -m model.gguf -ngl 99 --port 8080`,models:undefined},

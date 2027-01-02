@@ -4,7 +4,7 @@ import {emptyMeter, getHost, snapshotKey, type BubbleSnapshot, type MeterFrame} 
 
 const BOOT:BubbleSnapshot={state:'idle',haltKind:null,message:'',summary:'',risk:null,reasons:[],killed:false,edge:'right',offset:0.5,autoDockSec:15};
 
-/** Rendered by the Electron overlay host (`?overlay=1`): ONLY the bubble on a transparent page. State arrives over the host bridge; actions go back to the main window. */
+/** Rendered by the optional second Tauri window (`?overlay=1`): only the bubble on a transparent page. State arrives over the native host bridge; actions go back to the main window. */
 export default function OverlayWindowApp(){
   const host=getHost();
   const meterRef=useRef<MeterFrame>(emptyMeter(24));

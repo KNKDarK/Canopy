@@ -12,7 +12,8 @@ import {fetchExpectedSha256, sha256Source, opfsSink, readOpfsFile, streamDownloa
 import {runSelfTests, type TestResult} from './lib/tests';
 import {metaOf, renderTemplate, cloneDefaults, isLlmProvider, type ProcessId, type ProcessAiConfig} from './lib/processAi';
 import {EdgeRail} from './components/OverlayBubble';
-import {INITIAL_MACHINE, bubbleReducer, computeMeterFrame, emptyMeter, loadBubbleConfig, saveBubbleConfig, sanitizeBubbleConfig, shouldHideForFullscreen, getHost, matchCombo, comboToAccelerator, DEFAULT_BUBBLE_CONFIG, type BubbleMachine, type BubbleEvent, type BubbleConfig, type BubbleSnapshot, type BubbleAction, type MeterFrame} from './lib/bubble';
+import {INITIAL_MACHINE, bubbleReducer, computeMeterFrame, emptyMeter, loadBubbleConfig, saveBubbleConfig, sanitizeBubbleConfig, shouldHideForFullscreen, getHost, matchCombo, comboToAccelerator, DEFAULT_BUBBLE_CONFIG, BUBBLE_STORAGE_KEY, type BubbleMachine, type BubbleEvent, type BubbleConfig, type BubbleSnapshot, type BubbleAction, type MeterFrame} from './lib/bubble';
+import {isTauri, getDaemonToken, getAutostartEnabled, setAutostartEnabled, setCloseToTray, setDaemonDryRun, onNativeDryRun, hfStoreToken, hfStatus, hfDeleteToken, nativeModelDownload, nativeModelStatus, nativeModelVerify, nativeModelPause, type NativeModelStatus} from './lib/tauri';
 
 const VISION_MODES:Record<string,string>={
   both:'Return {"description":"...","targets":[{"label":"...","x":0..1,"y":0..1,"confidence":0..1}]}. Describe the screen briefly and locate the targets.',
@@ -69,12 +70,16 @@ function loadSettings():CanopySettings{
       const defProc=cloneDefaults();
       const mergedProc={...defProc};
       (Object.keys(defProc) as ProcessId[]).forEach(k=>{ mergedProc[k]={...defProc[k], ...(parsed.processes?.[k]||{})}; });
-      return {...DEFAULT_SETTINGS, ...parsed, daemonToken:'', processes:mergedProc};
+      const nativeSafety = isTauri() ? {daemon:'http://127.0.0.1:8765',daemonAutoPair:true,daemonDryRun:true,dryRunDefault:true,killKey:'Ctrl+Alt+Shift+X'} : {};
+      return {...DEFAULT_SETTINGS, ...parsed, daemonToken:'', processes:mergedProc, ...nativeSafety};
     }
   }catch{}
-  return {...DEFAULT_SETTINGS, processes:cloneDefaults()};
+  return {...DEFAULT_SETTINGS, processes:cloneDefaults(), ...(isTauri()?{daemonAutoPair:true}:{})};
 }
 function loadHistory():HistEntry[]{
+  // The installed app reads history from the paired daemon's SQLite database.
+  // Browser/developer mode alone uses localStorage as a non-native fallback.
+  if(isTauri()) return [];
   try{ const raw=localStorage.getItem('canopy-history-v1'); if(raw) return JSON.parse(raw).map((h:any,i:number)=>({...h,ts:h.ts??(Date.now()-i*1000)})); }catch{}
   return [];
 }
@@ -107,6 +112,7 @@ export default function App(){
   const [lastRoute,setLastRoute]=useState<RouteResult|null>(null);
   const [statusLine,setStatusLine]=useState('Deterministic router ready · dry-run rehearsal on Practice Canvas');
   const [history,setHistory]=useState<HistEntry[]>(loadHistory);
+  useEffect(()=>{ if(isTauri()) try{localStorage.removeItem('canopy-history-v1');}catch{} },[]);
   const [logs,setLogs]=useState<LogLine[]>([]);
   const [killFlash,setKillFlash]=useState(false);
   const [modState,setModState]=useState({ctrl:false,alt:false,shift:false,meta:false,stuckKeys:[] as string[],queueLength:0,inferenceRunning:false});
@@ -114,15 +120,25 @@ export default function App(){
   const [pttOn,setPttOn]=useState(false);
   const [daemonStatus,setDaemonStatus]=useState<DaemonStatus|null>(null);
   const daemonRef=useRef<{url:string; token:string; ok:boolean; dryRun:boolean}>({url:'http://127.0.0.1:8765', token:'', ok:false, dryRun:true});
+  // Tauri desktop app: autostart (Start on boot) + auto-paired daemon token (memory only, never persisted).
+  const native=isTauri();
+  const [autostart,setAutostart]=useState(false);
+  const [autostartBusy,setAutostartBusy]=useState(false);
+  useEffect(()=>{ if(native) getAutostartEnabled().then(setAutostart).catch(()=>{}); },[native]);
   // ── Overlay bubble: persisted edge config + 5-state machine + shared peak-hold meter ──
-  const [bubbleCfg,setBubbleCfgState]=useState<BubbleConfig>(()=>loadBubbleConfig());
+  // Desktop overlay is opt-in: no second WebView or floating pill on first launch.
+  const [bubbleCfg,setBubbleCfgState]=useState<BubbleConfig>(()=>{
+    const cfg=loadBubbleConfig();
+    try{ if(native&&!localStorage.getItem(BUBBLE_STORAGE_KEY)) return {...cfg,enabled:false}; }catch{}
+    return cfg;
+  });
   const setBubbleCfg=useCallback((patch:Partial<BubbleConfig>)=>{
     setBubbleCfgState(prev=>{ const next=sanitizeBubbleConfig({...prev,...patch}); saveBubbleConfig(next); return next; });
   },[]);
   const [machine,bubbleDispatch]=useReducer(reduceBubble,INITIAL_MACHINE);
   const meterRef=useRef<MeterFrame>(emptyMeter(24));
   const [ownFullscreen,setOwnFullscreen]=useState(false);
-  const [hostInfo,setHostInfo]=useState<{fullscreenApp:boolean|null;diagnostics:string[];exStyle?:string;hotkeys?:Record<string,boolean>}|null>(null);
+  const [hostInfo,setHostInfo]=useState<{fullscreenApp:boolean|null;diagnostics:string[];exStyle?:string;hotkeys?:Record<string,boolean>;overlayAvailable?:boolean}|null>(null);
   const [warmInfo,setWarmInfo]=useState('');
   const killEpochRef=useRef(0);   // bumped by Stop/Kill: every in-flight executeRoute checks it after each await and bails
   const host=getHost();
@@ -159,6 +175,7 @@ export default function App(){
   const dlCtlRef=useRef<Record<string,AbortController>>({});
   const dlRecvRef=useRef<Record<string,number>>({});
   const dlCancelledRef=useRef<Set<string>>(new Set());
+  const smallDownloadBytesRef=useRef<Record<string,Uint8Array>>({}); // browser-only, bounded by streamDownload's 120 MB cap
 
   const [tests,setTests]=useState<TestResult[]>([]);
   const [tone,setTone]=useState('Concise');
@@ -173,6 +190,25 @@ export default function App(){
   const log=useCallback((kind:string,msg:string)=>{
     setLogs(prev=>[...prev.slice(-220),{id:Date.now()+Math.random(),time:nowT(),kind,msg}]);
   },[]);
+  const handleSetAutostart=useCallback(async(v:boolean)=>{
+    setAutostartBusy(true);
+    try { const enabled=await setAutostartEnabled(v); setAutostart(enabled); setSettings({startOnBoot:enabled}); log('autostart',`Start on boot ${enabled?'enabled':'disabled'}`); }
+    catch(e:any) { log('autostart',`Start on boot failed: ${e?.message||e}`); }
+    finally { setAutostartBusy(false); }
+  },[log,setSettings]);
+  useEffect(()=>{ if(native) void setCloseToTray(settings.closeToTray).catch(e=>log('tray',`Could not update close-to-tray: ${e}`)); },[native,settings.closeToTray,log]);
+  useEffect(()=>{
+    if(!native) return;
+    let cancelled=false; let off:undefined|(()=>void);
+    void onNativeDryRun(v=>{
+      if(cancelled) return;
+      daemonRef.current.dryRun=v;
+      setDryRun(v);
+      setSettings({daemonDryRun:v,dryRunDefault:v});
+      log('safety',`Native DRY-RUN ${v?'ON':'OFF'}`);
+    }).then(fn=>{ if(cancelled) fn(); else off=fn; });
+    return()=>{cancelled=true; off?.();};
+  },[native,setSettings,log]);
   /** Fire-and-forget write to the paired daemon's SQLite history (no-op without the daemon). `seq` keeps a POST result from touching history order. */
   const daemonHistory=useCallback((e:Omit<HistEntry,'id'|'time'>,seq=true)=>{
     const d=daemonRef.current; if(!d.ok) return;
@@ -183,10 +219,10 @@ export default function App(){
   const addHistory=useCallback((e:Omit<HistEntry,'id'|'time'>)=>{
     const entry={...e,id:uid(),time:nowT(),ts:Date.now()};
     const days=settings.retentionDays; const cut=days>0?Date.now()-days*86400000:0;
-    setHistory(prev=>{ const next=[entry,...prev].filter(h=>!cut||(h.ts??Date.now())>=cut).slice(0,120); try{localStorage.setItem('canopy-history-v1',JSON.stringify(next));}catch{} return next; });
+    setHistory(prev=>{ const next=[entry,...prev].filter(h=>!cut||(h.ts??Date.now())>=cut).slice(0,120); if(!native) try{localStorage.setItem('canopy-history-v1',JSON.stringify(next));}catch{} return next; });
     daemonHistory(e,e.status==='executed'||e.status==='dry-run');
     return entry;
-  },[settings.retentionDays,daemonHistory]);
+  },[settings.retentionDays,daemonHistory,native]);
   /** One short tick when UI sounds are on. */
   const bounceFade=()=>{ if(settings.uiSounds) tick(920); };
 
@@ -213,24 +249,35 @@ export default function App(){
       const b=microBench(200); setBench(b);
       log('probe',`Hardware: ${h.os} · ${h.cores} cores · ${h.deviceMemoryGB?`~${h.deviceMemoryGB} GB deviceMemory`:'deviceMemory not exposed'} · GPU: ${h.gpuRenderer.slice(0,90)}`);
       log('probe',`Micro-bench: ${b.gflops} GFLOPS (${b.iterations} iters in ${b.ms} ms, JS Float32 FMA loop)`);
-      const dUrl=(settings.daemon||'http://127.0.0.1:8765').replace(/\/+$/,'');
-      // 1) daemon first (loopback, token-authenticated)
-      let dStatus:DaemonStatus={connected:false};
+      // Never send a native session token to a user-edited URL (including a prior browser setting).
+      const dUrl=native?'http://127.0.0.1:8765':(settings.daemon||'http://127.0.0.1:8765').replace(/\/+$/,'');
+      let sessionToken=native?'':settings.daemonToken;
+      if(native){ try{ sessionToken=await getDaemonToken(); }catch(e:any){ log('daemon',`Native pairing failed: ${e?.message||e}`); } }
+      let dStatus:DaemonStatus={connected:false}; let daemonDryRun=true;
       try{
-        const r=await fetch(`${dUrl}/api/status`,{headers:daemonHeaders(settings.daemonToken)}); const j=await r.json();
-        if(r.ok&&j?.name==='canopy-daemon') dStatus={connected:true,version:j.version,note:j.paired?'token ok':'token required',hf:undefined};
+        const r=await fetch(`${dUrl}/api/status`,{headers:daemonHeaders(sessionToken)}); const j=await r.json();
+        if(r.ok&&j?.name==='canopy-daemon'){
+          daemonDryRun=j.dryRun!==false;
+          dStatus={connected:true,paired:j.paired===true,note:j.paired?'token ok':'token required',version:j.version};
+        }
       }catch{}
-      setDaemonStatus(dStatus); daemonRef.current={url:dUrl,token:settings.daemonToken,ok:dStatus.connected&&dStatus.note==='token ok',dryRun:settings.daemonDryRun};
+      setDaemonStatus(dStatus); daemonRef.current={url:dUrl,token:sessionToken,ok:!!dStatus.paired,dryRun:daemonDryRun};
       // 2) probes: direct from the browser; when blocked (CORS) and the daemon is paired, retry through the daemon proxy
-      let probes=await probeBackends({ollama:settings.ollama,lmstudio:settings.lmstudio,llama:settings.llama,daemon:dUrl,token:settings.daemonToken});
-      if(daemonRef.current.ok){ for(const id of ['ollama','lmstudio','llama'] as const){ const p=probes.find(x=>x.id===id); if(p&&p.status!=='connected'){ const via=await daemonFetch(`/proxy/${id}${id==='ollama'?'/api/tags':id==='lmstudio'?'/v1/models':'/health'}`,{method:'GET'}); if(via){ const models=id==='ollama'?via.models?.map((m:any)=>m.name):id==='lmstudio'?via.data?.map((m:any)=>m.id):undefined; probes=probes.map(x=>x.id===id?{...x,status:'connected' as const,models,detail:`via daemon proxy · ${x.detail}`}:x); } } } }
+      let probes=await probeBackends({ollama:settings.ollama,lmstudio:settings.lmstudio,llama:settings.llama,daemon:dUrl,token:sessionToken});
+      if(daemonRef.current.ok){ for(const id of ['ollama','lmstudio','llama'] as const){ const p=probes.find(x=>x.id===id); if(p&&p.status!=='connected'){
+        const path=`/proxy/${id}${id==='ollama'?'/api/tags':id==='lmstudio'?'/v1/models':'/health'}`;
+        // On initial render daemonOk still reflects the previous React state; use this fresh token directly.
+        let via:any=null;
+        try{ const r=await fetch(dUrl+path,{headers:daemonHeaders(sessionToken),signal:AbortSignal.timeout(1500)}); if(r.ok) via=await r.json(); }catch{}
+        if(via){ const models=id==='ollama'?via.models?.map((m:any)=>m.name):id==='lmstudio'?via.data?.map((m:any)=>m.id):undefined; probes=probes.map(x=>x.id===id?{...x,status:'connected' as const,models,detail:`via daemon proxy · ${x.detail}`}:x); }
+      } } }
       setBackends(probes);
       const conn=probes.find(x=>x.id!=='daemon'&&x.status==='connected');
       if(conn){ log('backend',`${conn.name} CONNECTED (${conn.latencyMs} ms) — ${conn.detail}`); setStatusLine(`${conn.name} paired · deterministic fast-path still first`); }
       else if(daemonRef.current.ok){ log('backend','Daemon connected; llama-server / Ollama / LM Studio not reachable even through the daemon proxy.'); setMetrics({gen:null,pp:null,ttft:null,model:''}); }
       else if(!silent){ log('backend',`No local backend reachable — fail-closed: deterministic fast-path only. Ollama :11434 / LM Studio :1234 / llama-server :8080 timed out, refused, or browser CORS blocked.`); setMetrics({gen:null,pp:null,ttft:null,model:''}); }
-      if(daemonRef.current.ok) log('daemon',`Daemon v${dStatus.version} connected at ${dUrl} — history + retention + keychain (Windows) + allow-listed hotkeys`);
-      else if(dStatus.connected) log('daemon',`Daemon at ${dUrl} needs the pairing token (Settings › Daemon & Pairing).`);
+      if(daemonRef.current.ok) log('daemon',`Daemon v${dStatus.version} connected at ${dUrl} — SQLite history + guarded OS input${native?' · auto-paired by desktop app (token in memory only)':' · optional Windows keychain in developer mode'}`);
+      else if(dStatus.connected) log('daemon',native?`Daemon at ${dUrl} did not confirm the native session — no commands will run.`:`Daemon at ${dUrl} needs the pairing token (Settings › Daemon & Pairing).`);
     }catch(e:any){ log('probe',`Probe error: ${e?.message||e}`); }
     setProbing(false);
   },[settings.ollama,settings.lmstudio,settings.llama,settings.daemon,settings.daemonToken,settings.daemonAutoPair,settings.daemonDryRun,log,daemonOk]);
@@ -312,17 +359,31 @@ export default function App(){
   function pruneLocalHistory(){
     const days=settings.retentionDays; if(!days||days<=0) return;
     const cut=Date.now()-days*86400000;
-    setHistory(prev=>{ const next=prev.filter(h=>h.ts==null||h.ts>=cut); if(next.length!==prev.length){ try{localStorage.setItem('canopy-history-v1',JSON.stringify(next));}catch{} } return next; });
+    setHistory(prev=>{ const next=prev.filter(h=>h.ts==null||h.ts>=cut); if(!native&&next.length!==prev.length){ try{localStorage.setItem('canopy-history-v1',JSON.stringify(next));}catch{} } return next; });
   }
-  // Push-to-talk key from Settings → the OS overlay host registers the same accelerator.
+  // Push-to-talk key from Settings → Tauri registers the same OS-global accelerator.
   useEffect(()=>{ const acc=comboToAccelerator((settings.pttKey||'Alt+Space').trim()||'Alt+Space'); Promise.resolve(host?.setHotkey?.(acc)).then((ok:boolean|undefined)=>{ if(ok===false) log('keys',`OS host could not register ${acc} as a global shortcut — ${settings.pttKey} still works while Canopy is focused.`); }).catch(()=>{}); /* eslint-disable-next-line */ },[settings.pttKey,host]);
   // Daemon: keep retention + dry-run setting in sync once the daemon is paired.
-  useEffect(()=>{ if(!daemonOk) return; daemonFetch('/api/settings',{method:'POST',body:JSON.stringify({retentionDays:settings.retentionDays,dryRun:settings.daemonDryRun})});
+  useEffect(()=>{ if(!daemonOk) return; daemonFetch('/api/settings',{method:'POST',body:JSON.stringify(native?{retentionDays:settings.retentionDays}:{retentionDays:settings.retentionDays,dryRun:settings.daemonDryRun})});
     // Load SQLite history when the daemon is connected and the browser store is empty, or merge it in.
     daemonFetch('/api/history',{method:'GET'}).then((j:any)=>{ if(j?.entries){ serverHistory.current=true; setHistory(prev=>{ const ids=new Set(prev.map(h=>h.id)); const extra=j.entries.filter((e:any)=>!ids.has(e.id)).map((e:any)=>({id:e.id,ts:e.ts,time:new Date(e.ts).toLocaleTimeString([],{hour12:false}),cmd:e.cmd,status:e.status,detail:e.detail,reasons:e.reasons||[]})); return [...extra,...prev].slice(0,120); }); } }).catch(()=>{});
     // eslint-disable-next-line
-  },[daemonOk,settings.retentionDays,settings.daemonDryRun]);
+  },[daemonOk,settings.retentionDays,settings.daemonDryRun,native]);
   useEffect(()=>{ setDryRun(settings.dryRunDefault); },[settings.dryRunDefault]);
+  const changeDryRun=useCallback(async(v:boolean)=>{
+    if(native){
+      try{
+        const confirmed=await setDaemonDryRun(v); // Rust requires a registered OS-global kill-switch before OFF
+        daemonRef.current.dryRun=confirmed;
+        setDryRun(confirmed);
+        setSettings({dryRunDefault:confirmed,daemonDryRun:confirmed});
+        log('safety',`Native DRY-RUN ${confirmed?'ON':'OFF'} (confirmed by the daemon)`);
+      }catch(e:any){ log('safety',`DRY-RUN unchanged: ${e?.message||e}`); setStatusLine(`Cannot change DRY-RUN: ${e?.message||e}`); }
+    }else{
+      setDryRun(v); setSettings({dryRunDefault:v});
+      log('safety',`Dry-run ${v?'ON — actions rehearsed only':'OFF — native execution requires a paired daemon'}`);
+    }
+  },[native,setSettings,log]);
   useEffect(()=>{ if(stream&&videoRef.current&&!(videoRef.current as any).srcObject) (videoRef.current as any).srcObject=stream; },[stream,view,capturing]);
 
   const toneWrap=(base:string)=>{
@@ -342,25 +403,30 @@ export default function App(){
     bubbleDispatch({type:'EXEC',label:route.needsLLM?'Planning…':'Executing…'});
     setLastRoute(route); setRunning(true);
     setModState(s=>({...s,queueLength:Math.max(0,s.queueLength)}));
-    if(rank===2 && !route.needsLLM && !approved && daemonOk && !checkDangerous(cmd).dangerous){
-      // Un-gated command with the daemon paired: the daemon decides (same rules) and runs it; the UI shows the answer.
-      setStatusLine('Daemon: running…');
-      const r=await daemonFetch('/api/run',{method:'POST',body:JSON.stringify({cmd,approved:false,rules:settings.autoApproveRules.split('\n')})});
+    if(rank===2 && !route.needsLLM && daemonOk){
+      // The daemon, not the React router, is the final authority. An approved
+      // UI gate is first staged in the daemon, then consumed exactly once.
+      setStatusLine('Daemon: checking safety gate…');
+      const rules=settings.autoApproveRules.split('\n');
+      let r=await daemonFetch('/api/run',{method:'POST',body:JSON.stringify({cmd,approved:false,rules})});
       if(halted()){ setRunning(false); setPending(null); return; }
-      if(r?.detail==='staged'||r?.status==='pending'){ setStatusLine('Daemon needs approval — see the dock'); bubbleDispatch({type:'FAIL',message:'Daemon needs approval (see the dock)'}); setRunning(false); setPending(null); return; }
-      const d=r?.detail||'daemon did not answer'; log('daemon',`${cmd} → ${d}`);
-      addHistory({cmd,status:r?.status==='executed'?'executed':r?.status==='blocked'?'blocked':'dry-run',detail:d,route});
-      if(r?.ok) bubbleDispatch({type:'DONE',message:d}); else bubbleDispatch({type:'FAIL',message:d});
-      setRunning(false); setPending(null); return;
-    }
-    if(rank===2 && !route.needsLLM && approved && daemonOk){
-      // Approved: the paired daemon runs the real action (dry-run OFF in the daemon) and reports what it did. The UI shows its answer.
-      setStatusLine('Daemon: running the approved command…');
-      const r=await daemonFetch('/api/run',{method:'POST',body:JSON.stringify({cmd,approved:true,rules:settings.autoApproveRules.split('\n')})});
-      if(halted()){ setRunning(false); setPending(null); return; }
-      const d=r?.detail||'daemon did not answer'; log('daemon',`${cmd} → ${d}`);
-      addHistory({cmd,status:r?.status==='executed'?'executed':r?.status==='blocked'?'blocked':'dry-run',detail:d,route});
-      if(r?.ok) bubbleDispatch({type:'DONE',message:d}); else bubbleDispatch({type:'FAIL',message:d});
+      if(r?.status==='pending'){
+        if(!approved){
+          const reasons=Array.isArray(r.reasons)?r.reasons:['Daemon requires approval'];
+          setPending({cmd,route,reasons,rank:2});
+          bubbleDispatch({type:'NEEDS_APPROVAL',summary:`Daemon approval: “${cmd}”`,reasons});
+          addHistory({cmd,status:'pending',detail:`Daemon requires approval — ${reasons.join(', ')}`,reasons,route});
+          setStatusLine('Daemon needs approval — nothing executed yet.');
+          setRunning(false); return;
+        }
+        r=await daemonFetch('/api/run',{method:'POST',body:JSON.stringify({cmd,approved:true,rules})});
+        if(halted()){ setRunning(false); setPending(null); return; }
+      }
+      const detail=r?.detail||'Daemon did not answer — nothing executed';
+      log('daemon',`${cmd} → ${detail}`);
+      addHistory({cmd,status:r?.status==='executed'?'executed':r?.ok&&r?.status==='dry-run'?'dry-run':'blocked',detail,route});
+      if(r?.ok) bubbleDispatch({type:'DONE',message:detail}); else bubbleDispatch({type:'FAIL',message:detail});
+      setStatusLine(detail);
       setRunning(false); setPending(null); return;
     }
     if(route.needsLLM){
@@ -413,7 +479,7 @@ export default function App(){
       const m=extractStreamText(res.text).match(/\[[\s\S]*\]/);
       if(m){ try{ const plan=JSON.parse(m[0]); const v=validatePlan(plan); log('schema',v.valid?`Plan valid (${plan.length} actions)`:`Plan INVALID: ${v.errors.join('; ')} — rejected fail-closed`); if(v.valid){ actOnPractice(plan[0],cmd); } }catch{ log('schema','No parseable JSON plan in model output — nothing executed.'); } }
       else log('schema','Model returned no JSON array — nothing executed (fail-closed). Raw output in Console.');
-      addHistory({cmd,status:approved?'executed':'dry-run',detail:`Planner AI plan (${res.targetModel||target.model}) · TTFT ${res.ttftMs}ms · Gen ${res.genTokS} tok/s`,route});
+      addHistory({cmd,status:'dry-run',detail:`Planner AI plan rehearsed (${res.targetModel||target.model}) · TTFT ${res.ttftMs}ms · Gen ${res.genTokS} tok/s`,route});
       bubbleDispatch({type:'DONE',message:`Plan ready · ${res.ttftMs}ms TTFT`});
       setRunning(false); setPending(null); return;
     }
@@ -423,20 +489,12 @@ export default function App(){
     await delay;
     if(halted()){ setRunning(false); setPending(null); return; }
     actOnPractice(a,cmd);
-    // Real OS input: only through the paired daemon, only allow-listed hotkeys, only when its dry-run is OFF. Everything else stays a rehearsal.
-    let where='Rehearsed in browser (no OS input)'; let status:HistEntry['status']=approved&&!dryRun?'executed':'dry-run';
-    if(daemonOk&&!daemonRef.current.dryRun&&a&&a.kind==='hotkey'){
-      const ex=await daemonFetch('/api/exec',{method:'POST',body:JSON.stringify({action:a})});
-      if(halted()){ setRunning(false); setPending(null); return; }
-      if(ex?.ok){ where='Sent to the OS via daemon (Windows SendKeys)'; status='executed'; }
-      else { where=`Daemon refused: ${ex?.detail||'no answer'}`; status='blocked'; }
-    } else if(daemonOk&&a&&a.kind!=='hotkey'){
-      where='Rehearsed in browser (minimal daemon only sends allow-listed hotkeys; open/click/type need an app host)'; status='dry-run';
-    }
-    const detail=dryRun?`WOULD EXECUTE (dry-run): ${describeAction(a)} — rehearsed on Practice Canvas`:`${where}: ${describeAction(a)}`;
+    // No paired daemon: NEVER send OS input from this fallback. A paired daemon
+    // takes the /api/run branch above and enforces its own gate independently.
+    const detail=`${describeAction(a)} — rehearsed on Practice Canvas (no OS input)`;
     log('exec',toneWrap(`${detail} · ${route.latencyMs} ms fast-path`));
-    setStatusLine(toneWrap(`Done in ${route.latencyMs} ms (LLM bypassed): ${describeAction(a)}${dryRun?' · dry-run':''}`));
-    addHistory({cmd,status,detail,route});
+    setStatusLine(toneWrap(`Rehearsed in ${route.latencyMs} ms (LLM bypassed): ${describeAction(a)}`));
+    addHistory({cmd,status:'dry-run',detail,route});
     bounceFade();
     bubbleDispatch({type:'DONE',message:`Done in ${route.latencyMs} ms`});
     setRunning(false); setPending(null);
@@ -498,7 +556,7 @@ export default function App(){
       log('gate',`Auto-approve rule matched a SOFT gate (${ruins.join(', ')}) — recorded as Auto-approved (no gate)${hardGate(ruins)?' (hard gate — never auto-approved)':''}${dryRun?' · rehearsed (dry-run)':''}${daemonOk&&!daemonRef.current.dryRun?' · daemon dry-run is OFF':''}`);
       addHistory({cmd,status:'dry-run',detail:`Auto-approved by rule (soft gate: ${ruins.join(', ')}) — no approval needed${dryRun?' · rehearse':''}`,reasons:ruins,route});
     }
-    await executeRoute(cmd,route,false,daemonOk&&!danger.dangerous?2:0);   // paired daemon runs it; dangerous commands go through the approval gate first
+    await executeRoute(cmd,route,false,daemonOk&&!route.needsLLM?2:0);   // paired daemon reclassifies every deterministic command
   },[command,running,settings,executeRoute,log,addHistory,dryRun,daemonOk]);
 
   /** Releases the microphone completely: analyser loop, MediaStream tracks, AudioContext, recognition, and the shared peak meter. */
@@ -519,11 +577,12 @@ export default function App(){
     setPending(null); setRunning(false); setPttOn(false); releaseMic();
     setHistory(prev=>prev.map(h=>h.status==='pending'?{...h,status:'rejected',detail:'Cancelled — nothing executed'}:h));
     Object.values(dlCtlRef.current).forEach(c=>{try{c.abort();}catch{}});
+    if(native) setDownloads(d=>Object.fromEntries(Object.entries(d).map(([id,s])=>[id, s.state==='downloading'||s.state==='hashing'?{...s,state:'paused'}:s])));
     // Reset out of Planning / approval at once (bubbleReducer sends STOP from any active state back to idle).
     bubbleDispatch({type:'STOP',reason:why});
     log('stop',`${why} — pending cleared, ${aborted} in-flight inference request(s) aborted, mic released`); setStatusLine(why+'. Planning cleared, queue cleared, modifiers released.');
     setModState(s=>releaseAllModifiers(s));
-  },[log,releaseMic]);
+  },[log,releaseMic,native]);
 
   const killSwitch=useCallback(()=>{
     const rel=releaseAllModifiers(modState);
@@ -556,16 +615,26 @@ export default function App(){
   useEffect(()=>{
     const onKey=(e:KeyboardEvent)=>{
       const combo=`${e.ctrlKey?'Ctrl+':''}${e.altKey?'Alt+':''}${e.shiftKey?'Shift+':''}${e.metaKey?'Meta+':''}${e.key.length===1?e.key.toUpperCase():e.key}`;
+      if(matchCombo(settings.killKey||'Ctrl+Alt+Shift+X',e)){
+        e.preventDefault();
+        // The OS-global listener already delivers this press even when focused.
+        // Never process it twice (and never allow shortcut capture to swallow it).
+        if(!native||!hostInfo?.hotkeys?.kill) killSwitch();
+        return;
+      }
       if(captureNext){ e.preventDefault(); setCapturedCombo(combo); setCaptureNext(false); setSettings({pttKey:combo}); log('keys',`Push-to-talk key set to ${combo}`); return; }
-      if(matchCombo(e.key.toLowerCase()==='escape'?'Escape':settings.killKey||'Ctrl+Alt+Shift+X',e)){ e.preventDefault(); killSwitch(); return; }
-      if(e.key.toLowerCase()==='escape'){ if(settingsOpen) setSettingsOpen(false); else if(helpOpen) setHelpOpen(false); else if(pending||running) stopAction(); return; }
+      if(e.key.toLowerCase()==='escape'){  if(settingsOpen) setSettingsOpen(false); else if(helpOpen) setHelpOpen(false); else if(pending||running) stopAction(); return; }
       if(settingsOpen&&tabRef.current==='shortcuts'&&(e.ctrlKey||e.altKey||e.metaKey)&&e.key.toLowerCase()!=='x'){ e.preventDefault(); const c2=[e.ctrlKey?'Ctrl':null,e.altKey?'Alt':null,e.shiftKey?'Shift':null,e.metaKey?'Meta':null,e.key===' '?'Space':e.key.length===1?e.key.toUpperCase():e.key].filter(Boolean).join('+'); setSettings({pttKey:c2}); log('keys',`Push-to-talk key set to ${c2}`); return; }
-      if(!settingsOpen&&!helpOpen&&matchCombo(settings.pttKey||'Alt+Space',e)){ e.preventDefault(); togglePTT(); return; }
+      if(!settingsOpen&&!helpOpen&&matchCombo(settings.pttKey||'Alt+Space',e)){
+        e.preventDefault();
+        if(!native||!hostInfo?.hotkeys?.ptt) togglePTT();
+        return;
+      }
     };
     window.addEventListener('keydown',onKey);
     return ()=>window.removeEventListener('keydown',onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [killSwitch,settingsOpen,helpOpen,pending,running,captureNext,settings.pttKey,settings.killKey]);
+  }, [killSwitch,settingsOpen,helpOpen,pending,running,captureNext,settings.pttKey,settings.killKey,native,hostInfo?.hotkeys?.kill,hostInfo?.hotkeys?.ptt]);
 
   // Mic analyser loop
   const startMeter=()=>{
@@ -669,13 +738,24 @@ export default function App(){
     log('vision','Live capture stopped — tracks released');
   }
 
-  // Hugging Face — real whoami-v2
+  // Hugging Face — native mode validates via the daemon and stores ONLY in the OS keychain.
   async function hfConnect(){
     const tok=hfTokenInput.trim(); if(!tok){ return; }
     setHfBusy(true);
+    if(native){
+      try{
+        const identity=await hfStoreToken(tok);
+        setHfUser({...identity,_masked:identity.masked});
+        setHfTokenMem(''); setHfTokenInput('');
+        log('hf',`Connected as ${identity.name} · token ${identity.masked} stored in the native OS keychain`);
+        setStatusLine(`Hugging Face connected: ${identity.name}`);
+      }catch(e:any){ log('hf',`Native HF connect failed: ${e?.message||e} — no plaintext fallback`); setStatusLine(`HF connect failed: ${e?.message||e}`); }
+      finally { setHfBusy(false); }
+      return;
+    }
     try{
       const r=await fetch('https://huggingface.co/api/whoami-v2',{headers:{Authorization:`Bearer ${tok}`}});
-      if(!r.ok){ const txt=await r.text().catch(()=> ''); log('hf',`whoami-v2 HTTP ${r.status} ${txt.slice(0,120)} — token rejected, not stored`); setStatusLine(`HF connect failed: HTTP ${r.status}. Check token / licence acceptance.`); setHfBusy(false); return; }
+      if(!r.ok){ log('hf',`whoami-v2 HTTP ${r.status} — token rejected, not stored`); setStatusLine(`HF connect failed: HTTP ${r.status}. Check token / licence acceptance.`); setHfBusy(false); return; }
       const j=await r.json();
       setHfTokenMem(tok);
       setHfUser({...j,_masked:maskToken(tok)});
@@ -686,21 +766,93 @@ export default function App(){
     setHfBusy(false);
   }
   async function hfDisconnect(){
+    if(native){
+      try{ await hfDeleteToken(); log('hf','Removed HF credential from the native OS keychain'); }
+      catch(e:any){ log('hf',`Keychain deletion failed: ${e?.message||e}`); setStatusLine('HF disconnect failed: OS keychain could not delete the credential.'); return; }
+    }else if(daemonOk){ const r=await daemonFetch('/api/hf/disconnect',{method:'POST'}).catch(()=>null); if(r) log('hf','Daemon: HF token removed from the OS credential store'); }
     setHfUser(null); setHfTokenMem(''); setHfTokenInput(''); log('hf','Disconnected — token purged from memory');
-    if(daemonOk){ const r=await daemonFetch('/api/hf/disconnect',{method:'POST'}).catch(()=>null); if(r) log('hf','Daemon: HF token removed from the OS credential store'); }
+  }
+  useEffect(()=>{
+    if(!native) return;
+    let live=true;
+    void hfStatus().then(identity=>{
+      if(!live||!identity) return;
+      setHfUser({...identity,_masked:identity.masked});
+      if(identity.validated) log('hf',`Reconnected using OS keychain (${identity.masked})`);
+      else log('hf','HF token saved in OS keychain but unverified this session (offline or expired). Disconnect or retry when online.');
+    }).catch(e=>{ if(live) log('hf',`OS keychain: ${e?.message||e} (no plaintext fallback)`); });
+    return()=>{live=false;};
+  },[native,log]);
+
+  /** Native downloads are streamed + incrementally hashed by the bundled daemon, not WebView OPFS. */
+  function showNativeModelStatus(m:GgufModel,s:NativeModelStatus){
+    dlRecvRef.current[m.id]=s.received;
+    const total=s.total||m.sizeGB*1e9;
+    setDownloads(d=>({...d,[m.id]:{
+      pct:Math.max(0,Math.min(100,Math.round(s.received/total*100))),
+      state:s.state,received:s.received,
+      ...(s.sha?{sha:s.sha}:{}),
+      ...(s.mode?{resume:s.mode}:{}),
+      hashState:s.hashState,
+      hashMsg:s.hashState==='verified'?'Real file SHA-256 matches the Hugging Face LFS oid':s.hashState==='mismatch'?'SHA-256 mismatch — GGUF not trusted':s.state==='hashing'?'Hashing real file bytes on disk without buffering…':undefined,
+      ...(s.error?{error:s.error}:{}),
+    }}));
+  }
+  async function pollNativeModel(m:GgufModel, signal:AbortSignal, activate:boolean){
+    for(;;){
+      const s=await nativeModelStatus(m.id);
+      showNativeModelStatus(m,s);
+      if(s.state==='complete'&&s.hashState==='verified'){
+        if(activate){ setSettings({activeModelId:m.id}); setStatusLine(`Downloaded & SHA-256 verified ${m.name} (${fmtBytes(s.received)})`); }
+        else setStatusLine(`SHA-256 verified ${m.name} (${s.sha?.slice(0,16)}…)`);
+        log('sha256',`${m.id}: real file digest ${s.sha} matches the HF LFS oid`);
+        return;
+      }
+      if(s.state==='error'||s.state==='cancelled'||s.state==='paused'||s.state==='unverified'){
+        if(s.error) { log('download',`${m.id}: ${s.error}`); setStatusLine(`Model download failed: ${s.error}`); }
+        return;
+      }
+      if(signal.aborted) return;
+      await new Promise(r=>setTimeout(r,500));
+    }
+  }
+  async function downloadNativeModel(m:GgufModel){
+    if(activeDl.current[m.id]) return;
+    const ctl=new AbortController();
+    dlCtlRef.current[m.id]=ctl;
+    activeDl.current[m.id]={ctl,resume:null};
+    setDownloads(d=>({...d,[m.id]:{pct:0,state:'downloading',received:0,hashState:'unverified'}}));
+    try{
+      const started=await nativeModelDownload(m.id);
+      showNativeModelStatus(m,started);
+      log('download',`${m.id}: native disk stream started (${started.mode==='resumed'?'Range resume requested':'fresh'})`);
+      await pollNativeModel(m,ctl.signal,true);
+    }catch(e:any){ const error=String(e?.message||e); log('download',`${m.id}: ${error}`); setDownloads(d=>({...d,[m.id]:{pct:0,state:'error',received:dlRecvRef.current[m.id]||0,error}})); }
+    finally{ delete activeDl.current[m.id]; delete dlCtlRef.current[m.id]; }
+  }
+  async function pauseDownload(id:string,cancel=false){
+    if(!native){ dlCtlRef.current[id]?.abort(); return; }
+    dlCtlRef.current[id]?.abort();
+    try{
+      const status=await nativeModelPause(id,cancel);
+      const model=CATALOG.find(m=>m.id===id);
+      if(model) showNativeModelStatus(model,status);
+      log('download',`${id}: ${cancel?'cancelled (partial bytes deleted)':'paused (partial bytes kept)'}`);
+    }catch(e:any){ log('download',`${id}: could not ${cancel?'cancel':'pause'} — ${e?.message||e}`); }
   }
 
   /** Verify a model's REAL downloaded bytes against the expected HF LFS SHA-256. No hash of made-up text. */
   async function checkModelSha(m:GgufModel):Promise<{sha:string; match:boolean|null; expected:string|null; source:string}>{
-    const file=await readOpfsFile(m.file);
-    if(!file){ throw new Error('No downloaded file found in this browser (OPFS) for '+m.file); }
-    const sha=await sha256Source({chunks:[file]});
+    const small=smallDownloadBytesRef.current[m.id];
+    const file=small?null:await readOpfsFile(m.file);
+    if(!file&&!small){ throw new Error('No complete download found in this browser (OPFS or bounded memory) for '+m.file); }
+    const sha=await sha256Source(file?{chunks:[file]}:{bytes:small});
     const exp=await fetchExpectedSha256(m, fetch);
     return {sha, expected:exp.sha, match: exp.sha ? sha===exp.sha : null, source:exp.source};
   }
   async function shaFile(m:GgufModel):Promise<{sha:string; verdict:string; hs:'verified'|'mismatch'|'unverified'; msg:string}>{
     setDownloads(d=>({...d,[m.id]:{...(d[m.id]||{pct:0,state:'complete',received:0}),hashState:'hashing',hashMsg:'Hashing the downloaded file bytes…'}}));
-    let res; try{ res=await checkModelSha(m); }catch(e:any){ setDownloads(d=>({...d,[m.id]:{...(d[m.id]||{pct:0,state:'idle',received:0}),hashState:'unverified',hashMsg:e?.message||String(e)}})); throw e; }
+    let res; try{ res=await checkModelSha(m); }catch(e:any){ setDownloads(d=>({...d,[m.id]:{...(d[m.id]||{pct:0,state:'idle',received:0}),state:'unverified',hashState:'unverified',hashMsg:e?.message||String(e)}})); throw e; }
     const hs: 'verified'|'mismatch'|'unverified' = res.match===true?'verified':res.match===false?'mismatch':'unverified';
     const verdict=hs==='verified'?'Verified — matches the HF LFS hash':hs==='mismatch'?'Mismatch against the expected HF LFS hash':'Unverified — no expected hash from HF ('+res.source+')';
     setDownloads(d=>({...d,[m.id]:{...d[m.id],sha:res.sha,hashState:hs,hashMsg:verdict+(res.expected?' · expected '+res.expected.slice(0,16)+'…':''),...(hs==='mismatch'?{state:'error',error:'SHA-256 mismatch — file not trusted. Delete the file and download again.'}:{})}}));
@@ -710,7 +862,9 @@ export default function App(){
 
   // Resumable download: streamDownload validates 206 + Content-Range before appending; OPFS keeps multi-GB out of RAM; SHA-256 = real file bytes vs HF LFS oid.
   async function downloadModel(m:GgufModel,resume=false){
-    const prev=activeDl.current[m.id]; if(prev&&!resume){ return; }
+    if(native){ await downloadNativeModel(m); return; }
+    const prev=activeDl.current[m.id]; if(prev) return;
+    if(!resume) delete smallDownloadBytesRef.current[m.id];
     const ctl=new AbortController(); dlCancelledRef.current.delete(m.id); activeDl.current[m.id]={ctl,resume:resume?()=>{downloadModel(m,true);}:null}; dlCtlRef.current[m.id]=ctl;
     const startBytes=resume?(dlRecvRef.current[m.id]||0):0;
     if(!resume) dlRecvRef.current[m.id]=0;
@@ -725,21 +879,27 @@ export default function App(){
         if(res.kind==='status'&&(res.status===401||res.status===403)){ setDownloads(d=>({...d,[m.id]:{pct:0,state:'error',received:startBytes,error:`HTTP ${res.status} — ${m.gated?'gated repo: accept licence on HF first':'check HF token scopes'}. Download paused fail-closed.`}})); log('download',`${m.id} HTTP ${res.status} — gated/auth. Accept licence: https://huggingface.co/${m.repo}`); }
         else if(res.kind==='resume'){ setDownloads(d=>({...d,[m.id]:{...d[m.id],pct:Math.round((startBytes/(m.sizeGB*1e9))*100),state:'paused',received:startBytes,resume:'restarted',error:res.error+' Press Download again to start from byte 0 (200 Restarted).'}})); log('download',`${m.id} resume refused: ${res.error} — partial file kept, download paused`); }
         else if(res.kind==='status'){ setDownloads(d=>({...d,[m.id]:{pct:0,state:'error',received:startBytes,error:`HTTP ${res.status} from HF resolve (browser CORS may block large files)`}})); log('download',`${m.id} HTTP ${res.status}`); }
+        else if(res.kind==='storage'||res.kind==='integrity'){ setDownloads(d=>({...d,[m.id]:{pct:0,state:'error',received:startBytes,error:res.error,hashState:'unverified'}})); log('download',`${m.id}: ${res.error}`); }
         return;
       }
       dlRecvRef.current[m.id]=res.received;
-      // 206 Resumed = the server honored our Range; 200 Restarted = bytes from 0 (server ignored Range or fresh download).
+      if(!res.sinkUsed&&res.bytes) smallDownloadBytesRef.current[m.id]=res.bytes;
+      // Resume succeeds only on an exact 206; a 200 on resume is refused.
       const rm: 'resumed'|'restarted'|'fresh' = res.mode;
-      const resumeLabel = rm==='resumed'?'206 Resumed':rm==='restarted'?'200 Restarted':undefined;
+      const resumeLabel = rm==='resumed'?'206 Resumed':undefined;
       setDownloads(d=>({...d,[m.id]:{...d[m.id],pct:100,state:'complete',received:res.received,resume:rm,hashState:'hashing',hashMsg:'Hashing the downloaded file bytes…'}}));
       log('download',`${m.file} transfer complete · ${resumeLabel||'fresh download'} (HTTP ${res.status})`);
-      let sha=''; let shaLabel='';
-      try{ const v=await shaFile(m); sha=v.sha; shaLabel=v.verdict; if(v.hs==='mismatch'){ setStatusLine('Downloaded file FAILED SHA-256 — not trusted, not activated.'); log('sha256',`${m.id} ${v.verdict} — not activated`); return; } }
-      catch(e:any){ shaLabel='hash not computed: '+(e?.message||e); }
-      setDownloads(d=>({...d,[m.id]:{...d[m.id],pct:100,state:'complete',received:res.received,sha}}));
-      log('download',`Complete ${m.file} — ${(res.received/1e9).toFixed(2)} GB · SHA-256 ${sha.slice(0,16)}… (${shaLabel})`);
+      const verified=await shaFile(m);
+      if(verified.hs!=='verified'){
+        setDownloads(d=>({...d,[m.id]:{...d[m.id],state:verified.hs==='mismatch'?'error':'unverified',error:verified.msg}}));
+        setStatusLine(`${m.name} not activated: ${verified.msg}`);
+        log('sha256',`${m.id}: ${verified.msg}`);
+        return;
+      }
+      setDownloads(d=>({...d,[m.id]:{...d[m.id],pct:100,state:'complete',received:res.received,sha:verified.sha,hashState:'verified'}}));
+      log('download',`Verified ${m.file} — ${(res.received/1e9).toFixed(2)} GB · SHA-256 ${verified.sha.slice(0,16)}…`);
       setSettings({activeModelId:m.id});
-      setStatusLine(`Downloaded & activated ${m.name}${/MISMATCH|not computed/.test(shaLabel)?' — check the SHA-256 note':''}`);
+      setStatusLine(`Downloaded & SHA-256 verified ${m.name}`);
     }catch(e:any){
       if(e?.name==='AbortError' && dlCancelledRef.current.has(m.id)){
         setDownloads(d=>({...d,[m.id]:{pct:0,state:'cancelled',received:0}}));
@@ -754,15 +914,25 @@ export default function App(){
       }
     } finally { delete activeDl.current[m.id]; }
   }
-  function cancelDownload(id:string){ dlCancelledRef.current.add(id); dlCtlRef.current[id]?.abort(); dlRecvRef.current[id]=0; setDownloads(d=>({...d,[id]:{pct:0,state:'cancelled',received:0}})); log('download',`Cancelled ${id} — partial bytes discarded`); }
+  function cancelDownload(id:string){
+    if(native){ void pauseDownload(id,true); return; }
+    delete smallDownloadBytesRef.current[id];
+    dlCancelledRef.current.add(id); dlCtlRef.current[id]?.abort(); dlRecvRef.current[id]=0; setDownloads(d=>({...d,[id]:{pct:0,state:'cancelled',received:0}})); log('download',`Cancelled ${id} — partial bytes discarded`);
+  }
   async function verifySha(m:GgufModel){
+    if(native){
+      setStatusLine(`Hashing the downloaded file ${m.file} on disk…`);
+      try{ const s=await nativeModelVerify(m.id); showNativeModelStatus(m,s); await pollNativeModel(m,new AbortController().signal,false); }
+      catch(e:any){ log('sha256',`${m.id}: ${e?.message||e}`); setStatusLine(`SHA-256 check failed: ${e?.message||e}`); }
+      return;
+    }
     setStatusLine(`Hashing the downloaded file ${m.file} (real bytes)…`);
     try{ const v=await shaFile(m); log('sha256',`${m.id}: SHA-256 of the downloaded file = ${v.sha} — ${v.verdict}`); setStatusLine(`SHA-256 ${v.verdict} (${v.sha.slice(0,20)}…)`); }
     catch(e:any){ log('sha256',`${m.id}: ${e?.message||e}`); setStatusLine(`SHA-256 check failed: ${e?.message||e}`); }
   }
 
   async function pairDaemon(){
-    log('daemon',`Probe: daemon ${settings.daemon||'http://127.0.0.1:8765'} · Ollama ${settings.ollama} · LM Studio ${settings.lmstudio} · llama-server ${settings.llama} ${settings.daemonToken?'with daemon token (masked '+maskToken(settings.daemonToken)+')':'(no daemon token set)'}`);
+    log('daemon',native?'Re-probing the automatically paired bundled daemon and optional local model servers':`Developer probe: daemon ${settings.daemon||'http://127.0.0.1:8765'} · Ollama ${settings.ollama} · LM Studio ${settings.lmstudio} · llama-server ${settings.llama} ${settings.daemonToken?'with daemon token (masked '+maskToken(settings.daemonToken)+')':'(no daemon token set)'}`);
     await reprobe();
   }
   async function analyzeScreenWithVision(){
@@ -880,7 +1050,7 @@ export default function App(){
     }
   };
   const actionRef=useRef(handleBubbleAction); actionRef.current=handleBubbleAction;
-  const hotkeyRef=useRef<{ptt:()=>void;kill:()=>void}>({ptt:()=>{},kill:()=>{}}); hotkeyRef.current={ptt:()=>{togglePTT();},kill:killSwitch};
+  const hotkeyRef=useRef<{ptt:()=>void;kill:()=>void}>({ptt:()=>{},kill:()=>{}}); hotkeyRef.current={ptt:()=>{ if(!settingsOpen&&!helpOpen) togglePTT(); },kill:killSwitch};
 
   useEffect(()=>{   // fullscreen of Canopy's OWN page (Fullscreen API / PWA display-mode). Other apps' fullscreen needs the OS host.
     const mq=typeof window.matchMedia==='function'?window.matchMedia('(display-mode: fullscreen)'):null;
@@ -888,7 +1058,7 @@ export default function App(){
     chk(); document.addEventListener('fullscreenchange',chk); mq?.addEventListener?.('change',chk);
     return()=>{ document.removeEventListener('fullscreenchange',chk); mq?.removeEventListener?.('change',chk); };
   },[]);
-  useEffect(()=>{   // OS overlay host bridge (only present inside overlay-host/): global hotkeys, overlay-window actions, host diagnostics, dragged position
+  useEffect(()=>{   // Tauri bridge: global hotkeys, overlay-window actions, native diagnostics, dragged position
     if(!host) return;
     const offs=[host.onAction(a=>actionRef.current(a)),host.onHotkey(k=>hotkeyRef.current[k]()),host.onHostInfo(i=>setHostInfo(i)),host.onPosition(p=>setBubbleCfg({edge:p.edge,offset:p.offset}))];
     return()=>offs.forEach(off=>off());
@@ -910,7 +1080,7 @@ export default function App(){
     // eslint-disable-next-line react-hooks/exhaustive-deps
   },[bubbleCfg.warmPrefix,connectedBackend?.id,settings.llama,settings.processes?.llm?.systemPrompt,settings.processes?.llm?.provider]);
 
-  const railOn=bubbleCfg.enabled&&!host&&!hiddenByFullscreen;   // with the OS host running, ITS window replaces the in-app rail
+  const railOn=bubbleCfg.enabled&&(!host||hostInfo?.overlayAvailable===false)&&!hiddenByFullscreen; // Wayland: reserved rail; Windows/X11: optional native window
   const bubbleRail=railOn?<EdgeRail snap={bubbleSnap} meterRef={meterRef} onAction={handleBubbleAction} onMove={(edge,offset)=>setBubbleCfg({edge,offset})}/>:null;
 
   const viewTitle=NAV.find(n=>n.id===view)?.label||'Home';
@@ -978,7 +1148,7 @@ export default function App(){
         <Sep/><Tel label="RAM" value={ramText} title="JS heap used / deviceMemory total (browser signals)"/>
         <Sep/><span className="px-2.5 flex items-baseline gap-1.5 shrink-0" title={`${hw?.gpuRenderer||'GPU unknown'} — browsers cannot read free VRAM; the GB figure is your VRAM budget from Settings › Language Model, the backend tag comes from the real WebGL renderer.`}><span className="text-slate-500">VRAM</span><span className="font-medium text-slate-100 mono text-[11.5px]">≤{settings.vramBudgetGB} GB</span><span className="text-slate-400 text-[11px]">· {hw?shortBackend(hw.backendHint):'—'}</span></span>
         <span className="ml-auto flex items-center gap-2 pl-3">
-          <button onClick={()=>{const v=!dryRun; setDryRun(v); setSettings({dryRunDefault:v}); log('safety',`Dry-run ${v?'ON — actions rehearsed only':'OFF — approved actions rehearsed in browser; native execution needs daemon'}`);}} className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${dryRun?'bg-amber-500/15 border-amber-600/60 text-amber-300':'bg-slate-800 border-slate-700 text-slate-300'}`}>
+          <button onClick={()=>{void changeDryRun(!dryRun);}} className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${dryRun?'bg-amber-500/15 border-amber-600/60 text-amber-300':'bg-slate-800 border-slate-700 text-slate-300'}`}>
             <span className={`w-2 h-2 rounded-full ${dryRun?'bg-amber-400':'bg-slate-500'}`}/> DRY-RUN {dryRun?'ON':'OFF'}
           </button>
           <button onClick={killSwitch} className="flex items-center gap-1.5 bg-red-600 hover:bg-red-500 text-white rounded-lg px-2.5 py-1 text-[11px] font-bold shadow-lg shadow-red-900/30"><OctagonX size={14}/> KILL <span className="hidden xl:inline font-normal text-red-100/90 text-[10px]">Ctrl+Alt+Shift+X</span></button>
@@ -1022,11 +1192,11 @@ export default function App(){
             <div className="space-y-4">
               <section className="bg-[#0b1424] border border-slate-800 rounded-2xl p-4">
                 <div className="flex items-center gap-2"><Blocks size={16} className="text-cyan-300"/><h2 className="text-sm font-semibold text-white">Integration & Models</h2>
-                  <span className={`ml-auto text-[10px] font-semibold rounded-full px-2 py-0.5 ${hfUser?'bg-emerald-600/20 text-emerald-300':'bg-slate-800 text-slate-400'}`}>{hfUser?'HF Connected':'HF Not connected'}</span></div>
+                  <span className={`ml-auto text-[10px] font-semibold rounded-full px-2 py-0.5 ${hfUser?.validated===false?'bg-amber-600/20 text-amber-300':hfUser?'bg-emerald-600/20 text-emerald-300':'bg-slate-800 text-slate-400'}`}>{hfUser?.validated===false?'HF Saved · Unverified':hfUser?'HF Connected':'HF Not connected'}</span></div>
                 <div className="mt-3 space-y-2 text-[13px]">
-                  <Row k="Hugging Face" v={hfUser?`${hfUser.name||hfUser.fullname||'connected'} · ${maskToken(hfTokenMem)}`:'Not connected — token in Settings › Language Model'}/>
+                  <Row k="Hugging Face" v={hfUser?`${hfUser.name||hfUser.fullname||'connected'} · ${hfUser._masked||maskToken(hfTokenMem)}`:'Not connected — token in Settings › Language Model'}/>
                   <Row k="Local backend" v={connectedBackend?`${connectedBackend.name} · ${connectedBackend.latencyMs} ms`:'None reachable — deterministic only'}/>
-                  <Row k="Active model" v={`${activeModel.name} · ${activeModel.quant} · ${activeModel.sizeGB} GB`}/>
+                  <Row k="Selected model" v={`${activeModel.name} · ${activeModel.quant} · ${activeModel.sizeGB} GB (backend preference)`}/>
                   <Row k="Compatibility" v={`${compatForVram(activeModel,settings.vramBudgetGB).label} · ${activeModel.score}/100 · VRAM ≈${activeModel.vramGB} GB`}/>
                   <Row k="Per-process AIs" v={(['llm','vision','router','docs','stt'] as ProcessId[]).map(pid=>{const c=(settings.processes||cloneDefaults())[pid]; return `${({llm:'Planner',vision:'Vision',router:'Router',docs:'Docs',stt:'STT'})[pid]}:${!c.enabled?'off':c.provider==='inherit'?'main':c.provider}`;}).join(' · ')}/>
                 </div>
@@ -1119,7 +1289,7 @@ export default function App(){
               <section className="bg-[#0b1424] border border-slate-800 rounded-2xl p-4">
                 <h3 className="text-sm font-semibold text-white">Windows / Linux hook diagnostics</h3>
                 <div className="mt-2 text-[12px] space-y-2 leading-relaxed text-slate-400">
-                  {hw?.os==='Windows'&&<p><b className="text-slate-200">Windows detected.</b> Daemon plan: Win32 <span className="mono">SendInput</span> (DPI-aware, per-monitor) + UI Automation before vision fallback. This browser build rehearses on the Practice Canvas — pair the daemon for native input.</p>}
+                  {hw?.os==='Windows'&&<p><b className="text-slate-200">Windows detected.</b> Daemon plan: Win32 <span className="mono">SendInput</span> (DPI-aware, per-monitor) + UI Automation before vision fallback. DRY-RUN is ON by default; approved deterministic actions can use the paired daemon only when explicitly disabled.</p>}
                   {hw?.os==='Linux'&&<p><b className="text-slate-200">Linux detected.</b> Daemon runs <span className="mono">xdotool</span> (X11) / <span className="mono">ydotool</span> (Wayland via uinput) with explicit X11/Wayland diagnostics. Browser build rehearses only.</p>}
                   {hw?.os==='macOS'&&<p><b className="text-slate-200">macOS detected.</b> Daemon needs Accessibility permission for synthetic events (CGEvent). Browser build rehearses only.</p>}
                   {hw&&!['Windows','Linux','macOS'].includes(hw.os)&&<p>Unknown OS in browser — daemon diagnostics (SendInput / xdotool) require the desktop build.</p>}
@@ -1156,7 +1326,7 @@ export default function App(){
                 <div className="flex items-center gap-2"><span className="text-[11px] font-bold bg-cyan-600/25 text-cyan-200 rounded px-1.5 py-0.5">HF</span><h2 className="text-sm font-semibold text-white">Hugging Face</h2><span className={`ml-auto text-[10px] font-semibold rounded-full px-2 py-0.5 ${hfUser?'bg-emerald-600/20 text-emerald-300':'bg-slate-800 text-slate-400'}`}>{hfUser?'Connected':'Not connected'}</span></div>
                 <div className="mt-3 space-y-1.5 text-[12px]">
                   <Row k="whoami-v2" v={hfUser?`${hfUser.name||''} ${hfUser.email||''}`:'—'}/>
-                  <Row k="Token" v={hfTokenMem?maskToken(hfTokenMem)+' (keychain in desktop)':'not stored'}/>
+                  <Row k="Token" v={hfUser?`${hfUser._masked||maskToken(hfTokenMem)} ${native?'(OS keychain)':'(memory/keychain)'}`:'not connected'}/>
                   <Row k="Active GGUF" v={`${activeModel.name} · ${activeModel.quant}`}/>
                 </div>
                 <pre className="mt-2 bg-slate-950 border border-slate-800 rounded-lg p-2 text-[10px] mono text-slate-500 overflow-x-auto">POST /api/hf/connect · GET /api/hf/status · POST /api/hf/disconnect</pre>
@@ -1211,7 +1381,7 @@ export default function App(){
                 <Row k="Push-to-talk" v={settings.pttKey}/><Row k="Kill-switch" v={settings.killKey}/><Row k="Transcript confirmation" v={settings.confirmTranscript&&settings.ptConfirmed?'Required':'Staged only'}/>
               </div>
               <button onClick={()=>setSettingsOpenTracked(true,'shortcuts')} className="mt-3 text-xs bg-slate-800 border border-slate-700 hover:bg-slate-700 px-3 py-1.5 rounded-lg">Open Settings › Shortcuts</button>
-              <p className="text-[11px] text-slate-500 mt-3 leading-relaxed">In this browser build the hotkeys fire while Canopy is focused. With the overlay host running, the push-to-talk key and the kill-switch are registered as OS-global shortcuts (the host reports in Settings › Shortcuts whether the OS accepted them).</p>
+              <p className="text-[11px] text-slate-500 mt-3 leading-relaxed">{native?'Tauri registers push-to-talk and the kill-switch as OS-global shortcuts, including while minimized to tray. Settings › Shortcuts shows whether the OS accepted each one.':'Browser/developer mode hotkeys fire only while Canopy is focused. Install the desktop app for OS-global shortcuts.'}</p>
             </section>
           </div>}
 
@@ -1290,9 +1460,9 @@ export default function App(){
             {!pending&&!running&&<button onClick={()=>dispatch()} disabled={!command.trim()} className="shrink-0 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold text-sm px-4 py-3 rounded-xl flex items-center gap-1.5"><Send size={15}/> Send</button>}
           </div>
           <div className="flex items-center gap-3 mt-1.5 text-[10px] text-slate-600">
-            <span>{dryRun?'Dry-run ON — actions are rehearsed on the Practice Canvas only':daemonOk&&!daemonRef.current.dryRun?'Dry-run OFF · daemon dry-run OFF — allow-listed hotkeys are sent on Windows; other actions are rehearsed':'Dry-run OFF — actions are still rehearsed in this browser (no OS input)'}</span>
+            <span>{dryRun?'Dry-run ON — actions are rehearsed on the Practice Canvas only':daemonOk&&!daemonRef.current.dryRun?'Dry-run OFF · validated, approved deterministic actions may reach the OS via the daemon; LLM plans remain rehearsals':'Dry-run OFF in UI but no native daemon execution available — actions are rehearsed'}</span>
             <span className="hidden lg:inline">· delete / password / finance always need approval</span>
-            <button onClick={()=>setBubbleCfg({enabled:!bubbleCfg.enabled})} title="Toggle the docked overlay bubble (Settings › Desktop Agent › Overlay Bubble)" className={`ml-auto rounded-full border px-2 py-0.5 text-[10px] font-semibold ${bubbleCfg.enabled?'border-emerald-700/60 text-emerald-300 bg-emerald-900/20':'border-slate-700 text-slate-500 hover:text-slate-300'}`}>Bubble {bubbleCfg.enabled?(host?'on · OS overlay':`on · ${bubbleCfg.edge} edge`):'off'}</button>
+            <button onClick={()=>setBubbleCfg({enabled:!bubbleCfg.enabled})} title="Toggle the docked overlay bubble (Settings › Desktop Agent › Overlay Bubble)" className={`ml-auto rounded-full border px-2 py-0.5 text-[10px] font-semibold ${bubbleCfg.enabled?'border-emerald-700/60 text-emerald-300 bg-emerald-900/20':'border-slate-700 text-slate-500 hover:text-slate-300'}`}>Bubble {bubbleCfg.enabled?(host&&hostInfo?.overlayAvailable!==false?'on · OS overlay':`on · ${bubbleCfg.edge} rail`):'off'}</button>
             <span className="mono hidden md:inline">{settings.killKey} = kill · {settings.pttKey} = PTT</span>
           </div>
         </div>
@@ -1310,10 +1480,11 @@ export default function App(){
       onClearHistory={()=>{setHistory([]); setPending(null); try{localStorage.removeItem('canopy-history-v1');}catch{} daemonFetch('/api/history',{method:'DELETE'}); log('history','History cleared by user');}}
       hfTokenInput={hfTokenInput} setHfTokenInput={setHfTokenInput} hfUser={hfUser} hfBusy={hfBusy}
       onHfConnect={hfConnect} onHfDisconnect={hfDisconnect}
-      downloads={downloads} onDownload={(m)=>downloadModel(m,false)} onPauseDownload={(id)=>dlCtlRef.current[id]?.abort()} onResumeDownload={(m)=>downloadModel(m,true)} onCancelDownload={cancelDownload} onVerifySha={verifySha}
+      downloads={downloads} onDownload={(m)=>{void downloadModel(m,false);}} onPauseDownload={(id)=>{void pauseDownload(id);}} onResumeDownload={(m)=>{void downloadModel(m,true);}} onCancelDownload={cancelDownload} onVerifySha={verifySha}
       hw={hw} bench={bench} onReprobe={()=>{reprobe(false);}} tests={tests} onRunTests={async()=>setTests(await runSelfTests())} backendProbe={backends}
       daemonPaired={daemonPaired} onPairDaemon={pairDaemon}
-      daemonTokenMem={!!settings.daemonToken}
+      daemonTokenMem={!!settings.daemonToken||native}
+      native={native} autostartEnabled={autostart} autostartBusy={autostartBusy} onSetAutostart={handleSetAutostart} onSetDryRun={v=>{void changeDryRun(v);}}
       onTestProcess={testProcessAi}
       bubble={bubbleCfg} setBubble={setBubbleCfg} bubbleState={machine.state} hostConnected={!!host} hostInfo={hostInfo} warmInfo={warmInfo}
       onWarmNow={()=>{ warmPlanner('manual warm-up'); }} onResetBubble={()=>setBubbleCfg({edge:DEFAULT_BUBBLE_CONFIG.edge,offset:DEFAULT_BUBBLE_CONFIG.offset})}
@@ -1323,11 +1494,11 @@ export default function App(){
       <div className="slide-up w-full max-w-lg bg-[#0b1424] border border-slate-700 rounded-2xl p-5 max-h-[88vh] overflow-y-auto" onClick={e=>e.stopPropagation()}>
         <div className="flex items-center justify-between"><h2 className="font-bold text-white flex items-center gap-2"><CircleHelp size={18} className="text-emerald-300"/> Get Help — Canopy</h2><button onClick={()=>setHelpOpen(false)} className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400"><X size={17}/></button></div>
         <div className="mt-3 space-y-3 text-sm text-slate-300 leading-relaxed">
-          <p><b className="text-white">First 60 seconds.</b> 1) Settings › Language Model: paste an HF read token (or skip — deterministic mode works offline). 2) Start Ollama / LM Studio / llama-server, then press <b>Connect models</b> in the top strip. 3) Type “open Notepad” in the dock; try “delete temp files” to see the fail-closed approval gate. Optional: start the daemon (<span className="mono">node daemon/index.mjs</span>), paste its token in Settings › Daemon & Pairing.</p>
+          <p><b className="text-white">First 60 seconds.</b> {native?'Canopy started its bundled daemon and paired automatically — no browser or terminal needed.':'Browser/developer mode: start the daemon separately and paste its token in Settings › Daemon & Pairing.'} 1) Settings › Language Model: add an HF read token (or skip — deterministic mode works offline). 2) Start an optional local Ollama / LM Studio / llama-server backend, then press <b>Probe backends</b>. 3) Type “open Notepad” in the dock; try “delete temp files” to see the fail-closed approval gate.</p>
           <p><b className="text-white">Safety model.</b> Dry-run is ON by default (top strip). Every command — fast-path too — goes through the danger check first. Deletion, password and finance always need Approve and can never be auto-approved; shell, clipboard, settings and power need Approve unless an auto-approve rule matches. <span className="mono text-cyan-300">{settings.killKey}</span> kills everything and releases stuck modifiers.</p>
           <p><b className="text-white">Voice.</b> <span className="mono text-cyan-300">{settings.pttKey}</span> toggles push-to-talk (change it in Settings › Shortcuts). The meter is a real mic analyser; the transcript stages in the dock for confirmation. Local Whisper is not implemented yet — speech uses the browser's SpeechRecognition when present, or type.</p>
           <p><b className="text-white">Screen Guide.</b> Start live capture and pick a window — frames are downscaled (≤{settings.visionMaxPx}px) for inference while overlays map to full-res physical coordinates. “Analyze current screen” only runs with a captured frame and a multimodal model.</p>
-          <p><b className="text-white">Honest limits.</b> A browser cannot send real keystrokes. The minimal daemon can send allow-listed hotkeys on Windows when its dry-run is OFF. Open-app / click / type actions are only rehearsed on the Practice Canvas. See README “Verified vs Untested”.</p>
+          <p><b className="text-white">Honest limits.</b> {native?'Canopy can send validated OS input through its paired daemon only after you explicitly turn DRY-RUN OFF and approve dangerous commands. LLM plans are still rehearsed on the Practice Canvas; local model servers are optional.':'A normal browser cannot send real keystrokes. Use the native app for bundled daemon, tray and OS-global shortcuts.'} See README “Verified vs Untested”.</p>
           <div className="flex gap-2 pt-1">
             <button onClick={()=>{setHelpOpen(false); setSettingsOpen(true);}} className="bg-emerald-600 hover:bg-emerald-500 text-white text-sm px-3 py-2 rounded-lg">Open Settings</button>
             <button onClick={()=>{setHelpOpen(false); setView('probe');}} className="bg-slate-800 border border-slate-700 hover:bg-slate-700 text-sm px-3 py-2 rounded-lg">Run System Probe</button>

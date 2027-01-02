@@ -1,6 +1,7 @@
 'use strict';
-// Pure logic for the OS overlay host. Mirrors src/lib/bubble.ts EXACTLY —
+// Plain-Node geometry reference fixture. Mirrors src/lib/bubble.ts EXACTLY —
 // `node scripts/check-overlay-parity.mjs` compiles the TypeScript and diffs the two.
+// The old Electron runtime is gone; this fixture is deliberately dependency-free.
 // No Electron imports here so it can be tested under plain Node.
 
 const WS_EX = { TOPMOST: 0x00000008, TRANSPARENT: 0x00000020, TOOLWINDOW: 0x00000080, LAYERED: 0x00080000, NOACTIVATE: 0x08000000 };
@@ -52,11 +53,11 @@ function detectSession(env) {
 function linuxDiagnostics(session) {
   const d = [];
   if (session === 'wayland') {
-    d.push('Wayland session: Electron documents alwaysOnTop as unsupported and window positioning/moving without user input as blocked — the compositor may place this overlay as a normal window.');
-    d.push('Workaround: launch the host under XWayland with --ozone-platform=x11 so edge placement + always-on-top work.');
-    d.push('Fullscreen-app auto-hide is unavailable on Wayland (no global _NET_WM_STATE access); the in-app pill still hides for its own fullscreen only.');
+    d.push('Wayland session: Tauri cannot guarantee always-on-top, positioning or click-through; Canopy disables the native overlay and uses its reserved in-app rail.');
+    d.push('Workaround: log in to an X11 session for a non-focus-stealing native overlay.');
+    d.push('Fullscreen-app auto-hide is unavailable on Wayland (no global window-state query); the in-app rail still hides for Canopy fullscreen.');
   } else if (session === 'x11') {
-    d.push('X11 session: alwaysOnTop + focusable:false are honored by EWMH window managers (focusable:false also keeps the window on all workspaces). Fullscreen detection uses xprop — install x11-utils.');
+    d.push('X11 session: always-on-top and non-focusable overlay flags work with EWMH window managers; desktop-cursor hit testing keeps transparent margins click-through. Other-app fullscreen detection is unavailable.');
   } else {
     d.push('Session type unknown (no XDG_SESSION_TYPE / WAYLAND_DISPLAY / DISPLAY) — assuming placement may be unreliable.');
   }

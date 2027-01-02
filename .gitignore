@@ -5,3 +5,7 @@ overlay-host/package-lock.json
 daemon/data/
 daemon/*.json
 .vs/
+src-tauri/target/
+src-tauri/WixTools/
+src-tauri/gen/
+src-tauri/binaries/

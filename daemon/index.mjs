@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Canopy desktop daemon — a minimal, real, fail-closed loopback helper (no npm dependencies; Node >= 22).
-//   node daemon/index.mjs               start (prints a one-time pairing token unless one is set)
-//   node daemon/index.mjs pair          print the current loopback token (stored in daemon/data/token.json)
-//   browser: http://127.0.0.1:8765 · loopback only · every /api request except /api/status needs the token.
+// Canopy desktop daemon — loopback helper (no npm dependencies; bundled Node >= 22).
+// Tauri passes a fresh token via CANOPY_TOKEN: it is held in memory only, never written to disk.
+// Manual browser/developer mode still supports `node daemon/index.mjs pair` and token.json.
+// Every /api and /proxy route except /api/status needs an Authorization bearer token.
 'use strict';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -11,15 +11,24 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import * as EXEC from './executors.mjs';
+import { ModelDownloads } from './downloads.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
-const DATA = path.join(DIR, 'data');
+const DATA = process.env.CANOPY_DATA_DIR || path.join(DIR, 'data');
 const PORT = Number(process.env.CANOPY_PORT || 8765);
 const HOST = '127.0.0.1';
 const CMD = process.argv[2] || 'serve';
 const IS_WIN = process.platform === 'win32';
+const DESKTOP = process.env.CANOPY_DESKTOP === '1';
+const INSTANCE_ID = DESKTOP ? process.env.CANOPY_SESSION_ID : null;
+// A second, host-only token is never returned to the WebView. It protects
+// dry-run OFF and shutdown even if a renderer has the ordinary pairing token.
+const OWNER_TOKEN = DESKTOP ? process.env.CANOPY_OWNER_TOKEN : null;
+if (DESKTOP && (!process.env.CANOPY_TOKEN || !OWNER_TOKEN || !INSTANCE_ID || CMD !== 'serve')) throw new Error('Desktop mode requires in-memory pairing, owner and session tokens');
 const MAX_BODY = 256 * 1024;
 
 let dryRun = process.env.CANOPY_DRY_RUN !== '0';      // --dry-run default ON: nothing in OS is touched unless explicitly turned off at start.
@@ -53,16 +62,17 @@ function killActive(reason = 'killed') {
   for (const c of activeChildren) { try { c.kill('SIGKILL'); c.__stopReason = reason; } catch { /* already gone */ } }
   activeChildren.clear(); queue.length = 0;
 }
-/* Kill-switch: Ctrl+Alt+Shift+X handled outside the OS (app or this endpoint) must stop everything at once. */
-process.on('SIGTERM', () => killActive('SIGTERM'));
-process.on('SIGINT', () => killActive('SIGINT'));
+/* On SIGTERM/INT, the shutdown handler below aborts downloads, closes SQLite and exits. */
 
-fs.mkdirSync(DATA, { recursive: true });
+fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
 const tokenFile = path.join(DATA, 'token.json');
 const dbFile = path.join(DATA, 'canopy.sqlite');
 const readToken = () => { try { return JSON.parse(fs.readFileSync(tokenFile, 'utf8')).token; } catch { return null; } };
-let token = process.env.CANOPY_TOKEN || readToken();
+// The desktop branch must NEVER consult or create token.json; the sidecar
+// receives a fresh per-launch secret over its environment from the Rust host.
+let token = process.env.CANOPY_TOKEN || (DESKTOP ? null : readToken());
 if (!token) {
+  if (DESKTOP) throw new Error('Desktop pairing token was not provided');
   token = crypto.randomBytes(24).toString('base64url');
   fs.writeFileSync(tokenFile, JSON.stringify({ token }), { mode: 0o600 });
   if (!IS_WIN) fs.chmodSync(tokenFile, 0o600);
@@ -71,29 +81,34 @@ if (!token) {
 if (CMD === 'pair') { console.log(token); process.exit(0); }
 
 const db = new DatabaseSync(dbFile);
+const downloads = new ModelDownloads(DATA);
 db.exec(`PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY, ts INTEGER, cmd TEXT, status TEXT, detail TEXT, reasons TEXT);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);`);
 const getKV = (k) => { try { return JSON.parse(db.prepare('SELECT v FROM kv WHERE k=?').get(k)?.v ?? 'null'); } catch { return null; } };
 const setKV = (k, v) => db.prepare('INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').run(k, JSON.stringify(v));
 
+// Only the bundled Tauri WebView and local dev UI may read loopback replies.
+// No wildcard/null origin: other websites do not get a CORS-readable daemon.
+const ALLOWED_ORIGINS = new Set([
+  'http://localhost:5173', 'http://127.0.0.1:5173',
+  'http://tauri.localhost', 'https://tauri.localhost', 'tauri://localhost',
+]);
 const CORS = {
-  'Access-Control-Allow-Origin': 'http://localhost:5173',   // dev UI only; Vite preview/Electron use file:// (no CORS needed)
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Canopy-Client',
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-  'Vary': 'Origin',
+  Vary: 'Origin',
 };
-function send(res, status, body, headers = {}) {
-  const buf = body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body));
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...CORS, ...headers });
-  res.end(buf);
+function equalSecret(got, want) {
+  if (typeof got !== 'string' || typeof want !== 'string') return false;
+  const a = Buffer.from(got), b = Buffer.from(want);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 const authorized = (req) => {
   const h = String(req.headers.authorization || '');
-  const got = Buffer.from(h.startsWith('Bearer ') ? h.slice(7) : '');
-  const want = Buffer.from(token);
-  return got.length === want.length && crypto.timingSafeEqual(got, want);
+  return h.startsWith('Bearer ') && equalSecret(h.slice(7), token);
 };
+const ownerAuthorized = (req) => !DESKTOP || equalSecret(req.headers['x-canopy-owner'], OWNER_TOKEN);
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let n = 0; const parts = [];
@@ -108,11 +123,21 @@ const WINDOWS_KEYS = {
   enter: '{ENTER}', tab: '{TAB}', esc: '{ESC}', escape: '{ESC}', backspace: '{BACKSPACE}', delete: '{DELETE}', space: ' ',
   ctrl: '^', alt: '%', shift: '+', win: '#', up: '{UP}', down: '{DOWN}', left: '{LEFT}', right: '{RIGHT}',
 };
+// Track PowerShell/cmdkey input children as well as the explicit runChild path.
+// CREATE_NO_WINDOW is set by the Rust launcher and windowsHide by every child.
+function trackedExecFile(exe, args, options, callback) {
+  const child = execFile(exe, args, { ...options, windowsHide: true }, (...result) => {
+    activeChildren.delete(child);
+    callback(...result);
+  });
+  activeChildren.add(child);
+  return child;
+}
 function winSendKeys(seq) {
   // seq is built ONLY from an allow-list (modifiers + letters/digits + named keys) — never raw user text.
   return new Promise((resolve, reject) => {
     const ps = `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait(${JSON.stringify(seq)})`;
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 4000 }, (e) => e ? reject(e) : resolve());
+    trackedExecFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 4000 }, (e) => e ? reject(e) : resolve());
   });
 }
 function buildWinHotkey(keys) {
@@ -143,7 +168,7 @@ const MAX_QUEUE = 8;
 function winVirtualScreen() {
   return new Promise((resolve) => {
     const ps = "Add-Type -AssemblyName System.Windows.Forms; $v=[System.Windows.Forms.SystemInformation]::VirtualScreen; Write-Output (\"{0},{1},{2},{3}\" -f $v.Left,$v.Top,$v.Width,$v.Height)";
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 4000, windowsHide: true }, (e, out) => {
+    trackedExecFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 4000, windowsHide: true }, (e, out) => {
       if (e) return resolve(null); const p = String(out || '').trim().split(',').map(Number);
       resolve(p.length === 4 && p.every(Number.isFinite) ? { left: p[0], top: p[1], width: p[2], height: p[3] } : null);
     });
@@ -154,7 +179,7 @@ function winClick(x, y, button, dbl) {
     const down = button === 'right' ? 0x0008 : button === 'middle' ? 0x0020 : 0x0002;
     const up = button === 'right' ? 0x0010 : button === 'middle' ? 0x0040 : 0x0004;
     const ps = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class M { [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int x,int y); [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f,uint dx,uint dy,uint d,UIntPtr e); }'; [M]::SetCursorPos(" + x + "," + y + "); Start-Sleep -Milliseconds 20; [M]::mouse_event(" + down + ",0,0,0,[UIntPtr]::Zero); [M]::mouse_event(" + up + ",0,0,0,[UIntPtr]::Zero);" + (dbl ? " Start-Sleep -Milliseconds 60; [M]::mouse_event(" + down + ",0,0,0,[UIntPtr]::Zero); [M]::mouse_event(" + up + ",0,0,0,[UIntPtr]::Zero);" : "");
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 6000, windowsHide: true }, (e) => e ? reject(e) : resolve());
+    trackedExecFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 6000, windowsHide: true }, (e) => e ? reject(e) : resolve());
   });
 }
 function runChild(exe, args, label) {
@@ -162,8 +187,9 @@ function runChild(exe, args, label) {
     const c = spawn(exe, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     activeChildren.add(c); let err = '';
     c.stderr.on('data', (d) => { err += d; });
-    c.on('error', (e) => { activeChildren.delete(c); reject(e); });
-    c.on('exit', (code) => { activeChildren.delete(c); if (c.__stopReason) reject(new Error('stopped: ' + c.__stopReason)); else if (code === 0) resolve(); else reject(new Error(label + ' exited ' + code + (err ? ' — ' + err.trim().split('\n').pop() : ''))); });
+    const done = () => { activeChildren.delete(c); const i = queue.indexOf(c); if (i !== -1) queue.splice(i, 1); };
+    c.on('error', (e) => { done(); reject(e); });
+    c.on('exit', (code) => { done(); if (c.__stopReason) reject(new Error('stopped: ' + c.__stopReason)); else if (code === 0) resolve(); else reject(new Error(label + ' exited ' + code + (err ? ' — ' + err.trim().split('\n').pop() : ''))); });
     queue.push(c);
   });
 }
@@ -207,7 +233,7 @@ async function execAction(action, opts) {
       const id = String(action.target || '').toLowerCase(); const map = { browser: 'about:blank', files: 'file://' + (process.env.HOME || '/'), explorer: 'file://' + (process.env.HOME || '/') };
       try { await runChild('xdg-open', [map[id] || map.browser], 'xdg-open'); return { ok: true, status: 'executed', detail: `Opened ${id} (xdg-open)` }; } catch (e) { return { ok: false, status: 'blocked', detail: 'open_app failed: ' + e.message }; }
     }
-    try { const r = spawn(plan.exe, [], { shell: false, detached: true, stdio: 'ignore', windowsHide: false }); activeChildren.add(r); r.unref(); return { ok: true, status: 'executed', detail: `Opened ${plan.exe} (direct spawn, no shell)` }; }
+    try { const r = spawn(plan.exe, [], { shell: false, detached: true, stdio: 'ignore', windowsHide: false }); r.unref(); return { ok: true, status: 'executed', detail: `Opened ${plan.exe} (direct spawn, no shell)` }; }
     catch (e) { return { ok: false, status: 'blocked', detail: 'open_app failed: ' + e.message }; }
   }
   if (kind === 'click' || kind === 'double_click') {
@@ -247,7 +273,7 @@ function keychainCmd(verb, value) {
       if (!ps) return resolve('');
       const env = { ...process.env, CANOPY_HF_SECRET: String(value ?? '') };
       // The secret goes through an environment variable, not the command line (not visible in the process list).
-      return execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 8000, windowsHide: true, env }, (e) => e ? reject(e) : resolve(''));
+      return trackedExecFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 8000, windowsHide: true, env }, (e) => e ? reject(e) : resolve(''));
     }
     return reject(new Error(process.platform === 'darwin' ? 'Keychain helper (security add-generic-password) is not implemented on macOS in this minimal daemon' : 'Secret Service helper (secret-tool) is not implemented on Linux in this minimal daemon'));
   });
@@ -266,16 +292,17 @@ const listHistory = (sinceMs) => db.prepare('SELECT * FROM history WHERE ts >= ?
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${HOST}:${PORT}`);
   const origin = req.headers.origin;
-  const cors = origin === 'http://localhost:5173' || origin === 'http://127.0.0.1:5173' ? { ...CORS, 'Access-Control-Allow-Origin': origin } : CORS;
-  const reply = (status, body) => { const buf = body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body)); res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...cors }); res.end(buf); };
-  if (req.method === 'OPTIONS') return reply(204);
+  const cors = origin && ALLOWED_ORIGINS.has(origin) ? { ...CORS, 'Access-Control-Allow-Origin': origin } : CORS;
+  const reply = (status, body) => { const buf = body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': String(buf.length), 'Cache-Control': 'no-store', Connection: 'close', ...cors }); res.end(buf); };
+  if (req.method === 'OPTIONS') return reply(origin && !ALLOWED_ORIGINS.has(origin) ? 403 : 204);
   try {
     if (url.pathname === '/api/status') {
       const hasAuth = !!req.headers.authorization;
-      return reply(200, { name: 'canopy-daemon', version: '0.1.0', dryRun, paired: hasAuth && authorized(req), platform: process.platform, realInput: IS_WIN || process.platform === 'linux' });
+      return reply(200, { name: 'canopy-daemon', version: '0.1.0', instanceId: INSTANCE_ID,
+        dryRun, paired: hasAuth && authorized(req), platform: process.platform, realInput: IS_WIN || process.platform === 'linux' });
     }
-    if (!url.pathname.startsWith('/api/')) return reply(404, { error: 'not found' });
-    if (!authorized(req)) return reply(401, { error: 'Pairing token required. Run: node daemon/index.mjs pair — then paste it in Settings › Daemon & Pairing.' });
+    if (!url.pathname.startsWith('/api/') && !url.pathname.startsWith('/proxy/')) return reply(404, { error: 'not found' });
+    if (!authorized(req)) return reply(401, { error: 'Pairing token required' });
 
     if (url.pathname.startsWith('/proxy/')) {
       // Fixed loopback targets only (no open proxy): /proxy/ollama/..., /proxy/lmstudio/..., /proxy/llama/... → the configured local backend.
@@ -285,8 +312,12 @@ const server = http.createServer(async (req, res) => {
       const target = (process.env['CANOPY_' + m[1].toUpperCase()] || bases[m[1]]) + (m[2] || '/') + url.search;
       const init = { method: req.method, headers: { 'Content-Type': 'application/json' } };
       if (req.method === 'POST') init.body = await new Promise((res, rej) => { let n = 0; const parts = []; req.on('data', (c) => { n += c.length; if (n > 4 * 1024 * 1024) { rej(new Error('Body too large')); req.destroy(); return; } parts.push(c); }); req.on('end', () => res(Buffer.concat(parts))); req.on('error', rej); });
-      try { const r = await fetch(target, init); res.writeHead(r.status, { 'Content-Type': r.headers.get('content-type') || 'application/json', 'Cache-Control': 'no-store', ...cors }); const buf = Buffer.from(await r.arrayBuffer()); res.end(buf); }
-      catch (e) { return reply(502, { error: 'Local backend unreachable: ' + e.message }); }
+      try {
+        const r = await fetch(target, init);
+        res.writeHead(r.status, { 'Content-Type': r.headers.get('content-type') || 'application/json', 'Cache-Control': 'no-store', ...cors });
+        if (r.body) await pipeline(Readable.fromWeb(r.body), res);
+        else res.end();
+      } catch (e) { if (!res.headersSent) return reply(502, { error: 'Local backend unreachable: ' + e.message }); res.destroy(); }
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/history') {
@@ -305,15 +336,42 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/settings') {
       const b = await readBody(req);
-      if (typeof b.retentionDays === 'number') setKV('retentionDays', b.retentionDays);
+      // In desktop mode the renderer can request safety ON, but only the Rust
+      // host (which checks the OS-global kill-switch) can authorize OFF.
+      if (b.dryRun === false && !ownerAuthorized(req)) return reply(403, { error: 'Only the native host can disable dry-run' });
+      if (typeof b.retentionDays === 'number' && Number.isInteger(b.retentionDays) && b.retentionDays >= 0 && b.retentionDays <= 3650) setKV('retentionDays', b.retentionDays);
       if (Array.isArray(b.rules)) setKV('rules', b.rules.map((x) => String(x)));
       if (b.apps && typeof b.apps === 'object') { const clean = {}; for (const [k, v] of Object.entries(b.apps)) { const key = String(k).toLowerCase().replace(/[^a-z0-9_-]/g, ''); if (key && typeof v === 'string' && v.length && path.isAbsolute(v)) clean[key] = v; } setKV('apps', clean); }
-      if (typeof b.dryRun === 'boolean' && b.dryRun === false) { dryRun = false; }   // turning dry-run OFF needs an explicit request; ON is always allowed
-      if (b.dryRun === true) dryRun = true;
+      if (b.dryRun === false) dryRun = false;
+      if (b.dryRun === true) { dryRun = true; stopInFlight++; pending.clear(); killActive('dry-run'); }
       return reply(200, { ok: true, dryRun });
     }
     if (req.method === 'POST' && url.pathname === '/api/stop') {
-      stopInFlight++; killActive('stop'); return reply(200, { ok: true, stop: stopInFlight, killed: true, queue: 0 });
+      stopInFlight++; pending.clear(); killActive('stop'); await downloads.stopAll();
+      return reply(200, { ok: true, stop: stopInFlight, killed: true, queue: 0 });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/shutdown') {
+      if (!ownerAuthorized(req)) return reply(403, { error: 'Only the native host can shut down the desktop daemon' });
+      // After flushing the reply, stop children/downloads and close SQLite.
+      res.once('finish', () => { void shutdown(); });
+      return reply(200, { ok: true });
+    }
+    if (url.pathname === '/api/models/status' && req.method === 'GET') {
+      return reply(200, await downloads.status(url.searchParams.get('id')));
+    }
+    if (url.pathname === '/api/models/download' && req.method === 'POST') {
+      const b = await readBody(req); const hf = String(b.token || '');
+      if (hf && !/^hf_[A-Za-z0-9]{20,}$/.test(hf)) return reply(400, { error: 'Invalid Hugging Face token' });
+      return reply(200, await downloads.start(b.id, hf));
+    }
+    if (url.pathname === '/api/models/verify' && req.method === 'POST') {
+      const b = await readBody(req); const hf = String(b.token || '');
+      if (hf && !/^hf_[A-Za-z0-9]{20,}$/.test(hf)) return reply(400, { error: 'Invalid Hugging Face token' });
+      return reply(200, await downloads.verify(b.id, hf));
+    }
+    if (url.pathname === '/api/models/pause' && req.method === 'POST') {
+      const b = await readBody(req);
+      return reply(200, await downloads.pause(b.id, b.cancel === true));
     }
     if (req.method === 'POST' && url.pathname === '/api/run') {
       const b = await readBody(req);
@@ -349,20 +407,21 @@ const server = http.createServer(async (req, res) => {
       return reply(200, out);
     }
     if (req.method === 'POST' && url.pathname === '/api/exec') {
-      const b = await readBody(req);
-      const action = b.action || {};
-      const kind = action.kind || '';
-      const epoch = stopEpoch();
-      if (dryRun) { const p = await execAction(action, { dryRun: true }); if (!p.ok) return reply(400, { ok: false, detail: p.detail }); logDry(`exec ${kind}: ${p.detail}`); return reply(200, { ok: true, dryRun: true, detail: p.detail, plan: p.plan }); }
-      if (!['hotkey', 'open_app', 'click', 'double_click', 'type_text'].includes(kind)) return reply(400, { ok: false, detail: `Daemon cannot send ${kind} — supported: open_app, click, double_click, type_text, hotkey` });
-      // /api/exec is for already-approved actions; shell-like text still needs explicit approval via /api/run.
-      if (kind === 'type_text') { const v = validateTypeText(action.text); if (!v.ok) return reply(400, { ok: false, detail: v.detail }); if (v.shellLike && b.approved !== true) return reply(403, { ok: false, detail: 'Shell-like type text needs explicit approval' }); }
-      if (queue.length >= MAX_QUEUE) return reply(429, { ok: false, detail: 'Daemon action queue is full — clear it with /api/stop' });
-      const out = await execAction(action, { dryRun: false, epoch });
-      return reply(out.status === 'executed' ? 200 : 400, out);
+      // Never accept a caller-supplied action that bypasses the command gate.
+      return reply(403, { error: 'Direct action execution is disabled; use /api/run for staged deterministic commands' });
     }
-    /* Hugging Face token: stored in the OS credential store, never returned, only reported masked. */
+    /* HF whoami for Tauri: validate over HTTPS here (no WebView CORS), then Rust stores in keyring. */
+    if (req.method === 'POST' && url.pathname === '/api/hf/validate') {
+      const b = await readBody(req); const tok = String(b.token || '').trim();
+      if (!/^hf_[A-Za-z0-9]{20,}$/.test(tok)) return reply(400, { error: 'Not a Hugging Face token' });
+      const response = await fetch('https://huggingface.co/api/whoami-v2', { headers: { Authorization: `Bearer ${tok}` }, signal: AbortSignal.timeout(12000) });
+      if (!response.ok) return reply(403, { error: `Hugging Face rejected the token (HTTP ${response.status})` });
+      const j = await response.json();
+      return reply(200, { name: String(j.name || j.fullname || 'user').slice(0, 120), email: String(j.email || '').slice(0, 160) });
+    }
+    /* Browser/developer mode only: legacy Windows keychain support. Desktop uses Rust keyring instead. */
     if (req.method === 'POST' && url.pathname === '/api/hf/connect') {
+      if (DESKTOP) return reply(403, { error: 'Use the native OS keychain; the desktop daemon cannot store HF tokens' });
       const b = await readBody(req); const tok = String(b.token || '').trim();
       if (!/^hf_[A-Za-z0-9]{20,}$/.test(tok)) return reply(400, { error: 'Not a Hugging Face token' });
       const w = await fetch('https://huggingface.co/api/whoami-v2', { headers: { Authorization: `Bearer ${tok}` } }).catch((e) => ({ ok: false, status: 0, statusText: String(e.message || e) }));
@@ -376,6 +435,7 @@ const server = http.createServer(async (req, res) => {
       const s = getKV('hf') || { connected: false }; return reply(200, s);
     }
     if (req.method === 'POST' && url.pathname === '/api/hf/disconnect') {
+      if (DESKTOP) return reply(403, { error: 'Use the native OS keychain; the desktop daemon cannot delete HF tokens' });
       setKV('hf', { connected: false });
       try { await keychainCmd('delete'); } catch { /* nothing stored */ }
       return reply(200, { connected: false });
@@ -385,7 +445,24 @@ const server = http.createServer(async (req, res) => {
     return reply(400, { error: String(e?.message || e) });
   }
 });
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  stopInFlight++;
+  pending.clear();
+  killActive('shutdown');
+  await downloads.stopAll();
+  server.closeAllConnections();
+  await new Promise(resolve => server.close(resolve));
+  db.close();
+  process.exit(0);
+}
+for (const signal of ['SIGTERM','SIGINT']) {
+  process.once(signal, () => { void shutdown().catch(() => process.exit(1)); });
+}
+process.on('exit', () => killActive('exit'));
 server.listen(PORT, HOST, () => {
   console.log(`[canopy-daemon] http://${HOST}:${PORT} · dry-run ${dryRun ? 'ON' : 'OFF'} · history ${dbFile}`);
-  console.log(`[canopy-daemon] pairing token: node daemon/index.mjs pair`);
+  if (!DESKTOP) console.log('[canopy-daemon] pairing token: node daemon/index.mjs pair');
 });
