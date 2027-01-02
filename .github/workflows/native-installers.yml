@@ -41,7 +41,7 @@ jobs:
       - name: TypeScript, Vite, daemon, in-app and overlay parity checks
         run: npm run check
       - name: Build signed-by-nobody test installers with the verified, bundled Node sidecar
-        run: npm run build:tauri -- --bundles ${{ matrix.bundles }}
+        run: node scripts/build-native-ci.mjs ${{ matrix.bundles }}
       - uses: actions/upload-artifact@v4
         with:
           name: canopy-${{ matrix.name }}-installers
