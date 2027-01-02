@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Prepare a private, pinned Node.js runtime as a Tauri external binary. The user
 // never needs to install Node or start daemon/index.mjs: the installer contains
-// this runtime and the two dependency-free daemon modules as Tauri resources.
+// this runtime and the dependency-free daemon modules as Tauri resources.
 // Usage: node scripts/prepare-sidecar.mjs [--target x86_64-pc-windows-msvc]
 // The generated binary lives under src-tauri/binaries/ (gitignored).
 import { createHash } from 'node:crypto';
