@@ -35,13 +35,18 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev libkeyutils-dev patchelf build-essential
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev libkeyutils-dev patchelf build-essential xvfb xauth xdotool dbus-x11
       - name: Install exact frontend dependencies
         run: npm ci --no-audit --no-fund
       - name: TypeScript, Vite, daemon, in-app and overlay parity checks
         run: npm run check
       - name: Build signed-by-nobody test installers with the verified, bundled Node sidecar
         run: node scripts/build-native-ci.mjs ${{ matrix.bundles }}
+      - name: Launch the installed Debian GUI and auto-paired daemon under Xvfb
+        if: runner.os == 'Linux'
+        run: |
+          sudo dpkg -i src-tauri/target/release/bundle/deb/*.deb
+          xvfb-run -a -s '-screen 0 1280x900x24' dbus-run-session -- node scripts/smoke-native-linux.mjs "$(command -v canopy)"
       - uses: actions/upload-artifact@v4
         with:
           name: canopy-${{ matrix.name }}-installers

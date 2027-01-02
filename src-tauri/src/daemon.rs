@@ -24,7 +24,7 @@ const ADDR: &str = "127.0.0.1:8765";
 pub struct DaemonInfo {
     running: bool,
     port: u16,
-    dry_run: bool,
+    pub dry_run: bool,
     token_present: bool,
 }
 
